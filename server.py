@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""ClipsMe extractor server — own yt-dlp route (VPS, no third-party service).
+
+How it works: yt-dlp downloads the video+audio for a page URL, ffmpeg merges
+them into one real MP4 (H.264+AAC when available), and this server serves
+that file. The ClipsMe Cloudflare Worker uses it as UPSTREAM:
+  Worker -> GET <this server>/download?url=<page>&quality=720 -> 302 to
+  <this server>/file/<id>.mp4 -> the file itself.
+
+Endpoints:
+  GET /health                          -> {"ok": true}
+  GET /download?url=<page>&quality=720 -> 302 to /file/<id>.mp4 (or 502 JSON)
+  GET /file/<id>.mp4                   -> the merged MP4 (video/mp4)
+
+Env:
+  PORT (default 8080), CACHE_DIR (default ./cache), CACHE_MAX_MB (default 2048)
+  YTDLP_COOKIES_FILE — path to a cookies.txt exported from a signed-in
+      browser (needed when YouTube shows "Sign in to confirm you're not a
+      bot" for a video, e.g. the MrBeast test link from a datacenter IP).
+  YTDLP_PROXY — e.g. http://user:pass@host:port (residential proxy; the
+      other fix for the same bot-check). Datacenter IPs get bot-checked
+      on some videos; most videos work without either.
+
+Only the 13 allowed platform hosts are accepted. Files are cached by video
+id and pruned oldest-first over CACHE_MAX_MB. Intended for the owner's own
+videos or videos they have permission to reuse.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+PORT = int(os.environ.get("PORT", "8080"))
+CACHE_DIR = os.environ.get("CACHE_DIR", os.path.join(os.path.dirname(__file__), "cache"))
+CACHE_MAX_MB = int(os.environ.get("CACHE_MAX_MB", "2048"))
+COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE", "")
+PROXY = os.environ.get("YTDLP_PROXY", "")
+ALLOWED_HOSTS = {
+    "www.youtube.com", "youtube.com", "youtu.be", "m.youtube.com",
+    "www.tiktok.com", "tiktok.com", "vm.tiktok.com",
+    "www.instagram.com", "instagram.com",
+    "www.facebook.com", "facebook.com", "fb.watch",
+    "x.com", "twitter.com", "www.twitch.tv", "twitch.tv",
+    "vimeo.com", "www.vimeo.com",
+}
+LOCKS = {}
+LOCKS_GUARD = threading.Lock()
+
+
+def video_key(url):
+    return hashlib.sha256(url.encode()).hexdigest()[:16]
+
+
+def prune_cache():
+    try:
+        files = [(os.path.join(CACHE_DIR, f), os.path.getmtime(os.path.join(CACHE_DIR, f)))
+                 for f in os.listdir(CACHE_DIR)]
+    except FileNotFoundError:
+        return
+    total = sum(os.path.getsize(p) for p, _ in files)
+    if total <= CACHE_MAX_MB * 1024 * 1024:
+        return
+    for path, _ in sorted(files, key=lambda x: x[1]):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        total -= os.path.getsize(path) if os.path.exists(path) else 0
+        if total <= CACHE_MAX_MB * 1024 * 1024:
+            break
+
+
+def fetch(url, quality):
+    """Download+merge url to cache, return (filename, error)."""
+    host = (urlparse(url).hostname or "").lower()
+    if host not in ALLOWED_HOSTS:
+        return None, "host not allowed"
+    key = video_key(url + "|" + quality)
+    out = os.path.join(CACHE_DIR, f"{key}.mp4")
+    if os.path.exists(out) and os.path.getsize(out) > 100_000:
+        return out, None
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    with LOCKS_GUARD:
+        lock = LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        if os.path.exists(out) and os.path.getsize(out) > 100_000:
+            return out, None
+        fmt = (f"bestvideo[height<={quality}][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
+               f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
+               f"bestvideo[height<={quality}]+bestaudio/"
+               f"best[height<={quality}]/best")
+        cmd = ["yt-dlp", "--no-playlist", "--no-warnings",
+               "-f", fmt, "--merge-output-format", "mp4",
+               "-o", os.path.join(CACHE_DIR, f"{key}.%(ext)s")]
+        if COOKIES_FILE:
+            cmd += ["--cookies", COOKIES_FILE]
+        if PROXY:
+            cmd += ["--proxy", PROXY]
+        cmd += ["--", url]
+        try:
+            run = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            return None, "extractor timed out (10 min)"
+        if run.returncode != 0 or not os.path.exists(out):
+            err = (run.stderr or "").strip().splitlines()
+            for line in err:
+                if "Sign in to confirm" in line:
+                    return None, "YouTube bot-check for this video — needs cookies or a residential proxy (see README)"
+            return None, (err[-1] if err else "extractor failed")[:200]
+        if os.path.getsize(out) < 100_000:
+            return None, "downloaded file too small — likely failed"
+        prune_cache()
+        return out, None
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        sys.stderr.write("%s - %s\n" % (self.address_string(), a[0] % a[1:]))
+
+    def _json(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path == "/health":
+            return self._json(200, {"ok": True})
+        if u.path == "/download":
+            q = parse_qs(u.query)
+            url = (q.get("url") or [""])[0]
+            quality = (q.get("quality") or ["720"])[0]
+            if not re.fullmatch(r"\d{3,4}", quality):
+                quality = "720"
+            if not url:
+                return self._json(400, {"error": "missing url"})
+            path, err = fetch(url, quality)
+            if not path:
+                return self._json(502, {"error": err or "no route answered"})
+            name = os.path.basename(path)
+            proto = self.headers.get("X-Forwarded-Proto", "http")
+            host = self.headers.get("Host", f"127.0.0.1:{PORT}")
+            self.send_response(302)
+            self.send_header("Location", f"{proto}://{host}/file/{quote(name)}")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        m = re.fullmatch(r"/file/([0-9a-f]{16}\.mp4)", u.path)
+        if m:
+            path = os.path.join(CACHE_DIR, m.group(1))
+            if not os.path.exists(path):
+                return self._json(404, {"error": "file not found"})
+            size = os.path.getsize(path)
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="{m.group(1)}"')
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            with open(path, "rb") as f:
+                shutil.copyfileobj(f, self.wfile)
+            return
+        return self._json(404, {"error": "not found"})
+
+
+if __name__ == "__main__":
+    print(f"clipsme extractor listening on :{PORT} (cache {CACHE_DIR})", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

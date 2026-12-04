@@ -1,0 +1,9 @@
+services:
+  extractor:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      PORT: "8080"
+    # Keep yt-dlp fresh: rebuild weekly, or run `docker compose pull` + rebuild.
