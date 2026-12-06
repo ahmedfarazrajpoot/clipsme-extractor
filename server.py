@@ -101,28 +101,35 @@ def fetch(url, quality):
                f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
                f"bestvideo[height<={quality}]+bestaudio/"
                f"best[height<={quality}]/best")
-        cmd = ["yt-dlp", "--no-playlist", "--no-warnings",
-               "-f", fmt, "--merge-output-format", "mp4",
-               "-o", os.path.join(CACHE_DIR, f"{key}.%(ext)s")]
-        if COOKIES_FILE:
-            cmd += ["--cookies", COOKIES_FILE]
-        if PROXY:
-            cmd += ["--proxy", PROXY]
-        cmd += ["--", url]
-        try:
-            run = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        except subprocess.TimeoutExpired:
-            return None, "extractor timed out (10 min)"
-        if run.returncode != 0 or not os.path.exists(out):
+        is_yt = any(h in host for h in ("youtube.com", "youtu.be"))
+        client_attempts = [None, "youtube:player_client=tv,android_vr", "youtube:player_client=ios,mweb", "youtube:player_client=android_sdkless"] if (is_yt and not COOKIES_FILE) else [None]
+        last_err = "extractor failed"
+        for ext_args in client_attempts:
+            cmd = ["yt-dlp", "--no-playlist", "--no-warnings",
+                   "-f", fmt, "--merge-output-format", "mp4",
+                   "-o", os.path.join(CACHE_DIR, f"{key}.%(ext)s")]
+            if ext_args:
+                cmd += ["--extractor-args", ext_args]
+            if COOKIES_FILE:
+                cmd += ["--cookies", COOKIES_FILE]
+            if PROXY:
+                cmd += ["--proxy", PROXY]
+            cmd += ["--", url]
+            try:
+                run = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            except subprocess.TimeoutExpired:
+                return None, "extractor timed out (10 min)"
+            if run.returncode == 0 and os.path.exists(out) and os.path.getsize(out) >= 100_000:
+                prune_cache()
+                return out, None
             err = (run.stderr or "").strip().splitlines()
-            for line in err:
-                if "Sign in to confirm" in line:
-                    return None, "YouTube bot-check for this video — needs cookies or a residential proxy (see README)"
-            return None, (err[-1] if err else "extractor failed")[:200]
-        if os.path.getsize(out) < 100_000:
-            return None, "downloaded file too small — likely failed"
-        prune_cache()
-        return out, None
+            if any("Sign in to confirm" in line for line in err):
+                last_err = "YouTube bot-check for this video — needs cookies or a residential proxy (see README)"
+                continue
+            last_err = (err[-1] if err else "extractor failed")[:200]
+            if not is_yt:
+                break
+        return None, last_err
 
 
 class Handler(BaseHTTPRequestHandler):
