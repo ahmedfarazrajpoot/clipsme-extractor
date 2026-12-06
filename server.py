@@ -42,11 +42,28 @@ from urllib.error import HTTPError
 PORT = int(os.environ.get("PORT", "8080"))
 CACHE_DIR = os.environ.get("CACHE_DIR", os.path.join(os.path.dirname(__file__), "cache"))
 CACHE_MAX_MB = int(os.environ.get("CACHE_MAX_MB", "2048"))
-COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE", "")
-PROXY = os.environ.get("YTDLP_PROXY", "")
+COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+ENV_COOKIES_TEXT = os.environ.get("YTDLP_COOKIES", "").strip()
+RUNTIME_COOKIES_FILE = os.path.join(CACHE_DIR, "yt_cookies.txt")
+PROXY = os.environ.get("YTDLP_PROXY", "").strip()
 YOUTUBE_API_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
 YOUTUBE_REFERER = os.environ.get("YOUTUBE_REFERER", "https://ahmedfarazrajpoot.github.io/clipsme/").strip()
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+LAST_DOWNLOAD_STATUS = "—"
 ALLOWED_YT_ENDPOINTS = {"videos", "channels", "playlistItems", "search"}
+PIPED_MIRRORS = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://pipedapi.leptons.xyz",
+    "https://pipedapi-libre.kavin.rocks",
+]
+INVIDIOUS_MIRRORS = [
+    "https://inv.nadeko.net",
+    "https://invidious.privacyredirect.com",
+    "https://yt.cdaut.de",
+    "https://invidious.nerdvpn.de",
+    "https://invidious.fdn.fr",
+]
 ALLOWED_HOSTS = {
     "www.youtube.com", "youtube.com", "youtu.be", "m.youtube.com",
     "www.tiktok.com", "tiktok.com", "vm.tiktok.com",
@@ -63,10 +80,25 @@ def video_key(url):
     return hashlib.sha256(url.encode()).hexdigest()[:16]
 
 
+def active_cookies_file():
+    if COOKIES_FILE and os.path.isfile(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 10:
+        return COOKIES_FILE
+    if ENV_COOKIES_TEXT and not os.path.isfile(RUNTIME_COOKIES_FILE):
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(RUNTIME_COOKIES_FILE, "w", encoding="utf-8") as cf:
+                cf.write(ENV_COOKIES_TEXT)
+        except OSError:
+            pass
+    if os.path.isfile(RUNTIME_COOKIES_FILE) and os.path.getsize(RUNTIME_COOKIES_FILE) > 10:
+        return RUNTIME_COOKIES_FILE
+    return ""
+
+
 def prune_cache():
     try:
         files = [(os.path.join(CACHE_DIR, f), os.path.getmtime(os.path.join(CACHE_DIR, f)))
-                 for f in os.listdir(CACHE_DIR)]
+                 for f in os.listdir(CACHE_DIR) if f.endswith((".mp4", ".webm", ".mkv", ".part"))]
     except FileNotFoundError:
         return
     total = sum(os.path.getsize(p) for p, _ in files)
@@ -82,45 +114,108 @@ def prune_cache():
             break
 
 
+def _extract_yt_id(url):
+    m = re.search(r"(?:youtu\.be/|v=|shorts/|embed/|live/)([A-Za-z0-9_-]{11})", url or "")
+    return m.group(1) if m else ""
+
+
+def _try_mirror_download(yt_id, out_path):
+    if not yt_id:
+        return False
+    hdrs = {"User-Agent": BROWSER_UA, "Accept": "application/json"}
+    candidates = []
+    for base in PIPED_MIRRORS:
+        try:
+            req = Request(f"{base}/streams/{yt_id}", headers=hdrs)
+            with urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+            streams = [s for s in (data.get("videoStreams") or []) if not s.get("videoOnly") and (s.get("mimeType") or "").find("mp4") > -1 and s.get("url")]
+            streams.sort(key=lambda s: int(s.get("height") or 0), reverse=True)
+            if streams:
+                candidates.append(streams[0]["url"])
+                break
+        except Exception:
+            continue
+    for base in INVIDIOUS_MIRRORS:
+        if candidates:
+            break
+        try:
+            req = Request(f"{base}/api/v1/videos/{yt_id}", headers=hdrs)
+            with urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+            streams = [s for s in (data.get("formatStreams") or []) if "mp4" in (s.get("type") or "") and s.get("url")]
+            if streams:
+                candidates.append(streams[-1]["url"])
+                break
+        except Exception:
+            continue
+    for stream_url in candidates:
+        try:
+            tmp_out = out_path + ".mirror.tmp"
+            req = Request(stream_url, headers={"User-Agent": BROWSER_UA})
+            with urlopen(req, timeout=45) as resp, open(tmp_out, "wb") as wf:
+                shutil.copyfileobj(resp, wf)
+            if os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 100_000:
+                os.replace(tmp_out, out_path)
+                return True
+            if os.path.exists(tmp_out):
+                os.remove(tmp_out)
+        except Exception:
+            pass
+    return False
+
+
 def fetch(url, quality):
     """Download+merge url to cache, return (filename, error)."""
+    global LAST_DOWNLOAD_STATUS
     host = (urlparse(url).hostname or "").lower()
     if host not in ALLOWED_HOSTS:
         return None, "host not allowed"
     key = video_key(url + "|" + quality)
     out = os.path.join(CACHE_DIR, f"{key}.mp4")
     if os.path.exists(out) and os.path.getsize(out) > 100_000:
+        LAST_DOWNLOAD_STATUS = "OK"
         return out, None
     os.makedirs(CACHE_DIR, exist_ok=True)
     with LOCKS_GUARD:
         lock = LOCKS.setdefault(key, threading.Lock())
     with lock:
         if os.path.exists(out) and os.path.getsize(out) > 100_000:
+            LAST_DOWNLOAD_STATUS = "OK"
             return out, None
+        cookies_path = active_cookies_file()
         fmt = (f"bestvideo[height<={quality}][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
                f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
                f"bestvideo[height<={quality}]+bestaudio/"
                f"best[height<={quality}]/best")
         is_yt = any(h in host for h in ("youtube.com", "youtu.be"))
-        client_attempts = [None, "youtube:player_client=tv,android_vr", "youtube:player_client=ios,mweb", "youtube:player_client=android_sdkless"] if (is_yt and not COOKIES_FILE) else [None]
+        client_attempts = [None, "youtube:player_client=tv,android_vr", "youtube:player_client=ios,mweb", "youtube:player_client=android_sdkless"] if (is_yt and not cookies_path) else [None]
         last_err = "extractor failed"
         for ext_args in client_attempts:
-            cmd = ["yt-dlp", "--no-playlist", "--no-warnings",
-                   "-f", fmt, "--merge-output-format", "mp4",
-                   "-o", os.path.join(CACHE_DIR, f"{key}.%(ext)s")]
+            cmd = [
+                "yt-dlp", "--no-playlist", "--no-warnings",
+                "--user-agent", BROWSER_UA,
+                "--sleep-requests", "1",
+                "--retries", "3",
+                "--no-check-certificates",
+                "-f", fmt, "--merge-output-format", "mp4",
+                "-o", os.path.join(CACHE_DIR, f"{key}.%(ext)s"),
+            ]
             if ext_args:
                 cmd += ["--extractor-args", ext_args]
-            if COOKIES_FILE:
-                cmd += ["--cookies", COOKIES_FILE]
+            if cookies_path:
+                cmd += ["--cookies", cookies_path]
             if PROXY:
                 cmd += ["--proxy", PROXY]
             cmd += ["--", url]
             try:
                 run = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
             except subprocess.TimeoutExpired:
+                LAST_DOWNLOAD_STATUS = "Error"
                 return None, "extractor timed out (10 min)"
             if run.returncode == 0 and os.path.exists(out) and os.path.getsize(out) >= 100_000:
                 prune_cache()
+                LAST_DOWNLOAD_STATUS = "OK"
                 return out, None
             err = (run.stderr or "").strip().splitlines()
             if any("Sign in to confirm" in line for line in err):
@@ -129,6 +224,11 @@ def fetch(url, quality):
             last_err = (err[-1] if err else "extractor failed")[:200]
             if not is_yt:
                 break
+        if is_yt and _try_mirror_download(_extract_yt_id(url), out):
+            prune_cache()
+            LAST_DOWNLOAD_STATUS = "OK"
+            return out, None
+        LAST_DOWNLOAD_STATUS = "Bot-check" if "bot-check" in last_err.lower() else "Error"
         return None, last_err
 
 
@@ -148,9 +248,51 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, X-Goog-Api-Key")
         self.end_headers()
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        if u.path != "/cookies":
+            return self._json(404, {"error": "not found"})
+        length = int(self.headers.get("Content-Length") or "0")
+        if length <= 0 or length > 524288:
+            return self._json(400, {"error": "invalid payload size"})
+        try:
+            body = self.rfile.read(length).decode("utf-8", "ignore")
+            data = json.loads(body) if body.strip().startswith("{") else {"cookies": body}
+        except Exception:
+            return self._json(400, {"error": "invalid JSON body"})
+        if data.get("clear"):
+            try:
+                if os.path.exists(RUNTIME_COOKIES_FILE):
+                    os.remove(RUNTIME_COOKIES_FILE)
+            except OSError:
+                pass
+            return self._json(200, {"ok": True, "cookiesSaved": bool(active_cookies_file())})
+        txt = str(data.get("cookies") or "").strip()
+        if len(txt) < 16:
+            return self._json(400, {"error": "paste valid Netscape youtube.com cookies text"})
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(RUNTIME_COOKIES_FILE, "w", encoding="utf-8") as cf:
+            cf.write(txt + "\n")
+        try:
+            os.chmod(RUNTIME_COOKIES_FILE, 0o600)
+        except OSError:
+            pass
+        return self._json(200, {"ok": True, "cookiesSaved": True})
+
+    def do_DELETE(self):
+        u = urlparse(self.path)
+        if u.path != "/cookies":
+            return self._json(404, {"error": "not found"})
+        try:
+            if os.path.exists(RUNTIME_COOKIES_FILE):
+                os.remove(RUNTIME_COOKIES_FILE)
+        except OSError:
+            pass
+        return self._json(200, {"ok": True, "cookiesSaved": bool(active_cookies_file())})
 
     def _yt_api(self, q):
         endpoint = (q.get("endpoint") or [""])[0].strip()
@@ -187,7 +329,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/health":
-            return self._json(200, {"ok": True, "ytApi": bool(YOUTUBE_API_KEY)})
+            return self._json(200, {
+                "ok": True,
+                "ytApi": bool(YOUTUBE_API_KEY),
+                "cookiesSaved": bool(active_cookies_file()),
+                "lastDownload": LAST_DOWNLOAD_STATUS,
+            })
         if u.path == "/yt-api":
             return self._yt_api(parse_qs(u.query))
         if u.path == "/download":
