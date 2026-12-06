@@ -35,13 +35,18 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 PORT = int(os.environ.get("PORT", "8080"))
 CACHE_DIR = os.environ.get("CACHE_DIR", os.path.join(os.path.dirname(__file__), "cache"))
 CACHE_MAX_MB = int(os.environ.get("CACHE_MAX_MB", "2048"))
 COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE", "")
 PROXY = os.environ.get("YTDLP_PROXY", "")
+YOUTUBE_API_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
+YOUTUBE_REFERER = os.environ.get("YOUTUBE_REFERER", "https://ahmedfarazrajpoot.github.io/clipsme/").strip()
+ALLOWED_YT_ENDPOINTS = {"videos", "channels", "playlistItems", "search"}
 ALLOWED_HOSTS = {
     "www.youtube.com", "youtube.com", "youtu.be", "m.youtube.com",
     "www.tiktok.com", "tiktok.com", "vm.tiktok.com",
@@ -133,10 +138,51 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, X-Goog-Api-Key")
+        self.end_headers()
+
+    def _yt_api(self, q):
+        endpoint = (q.get("endpoint") or [""])[0].strip()
+        if endpoint not in ALLOWED_YT_ENDPOINTS:
+            return self._json(400, {"error": {"message": "invalid YouTube endpoint"}})
+        if not YOUTUBE_API_KEY:
+            return self._json(503, {"error": {"message": "API key not connected on server", "errors": [{"reason": "serverKeyMissing"}]}})
+        fwd = []
+        for k, vals in q.items():
+            if k in ("endpoint", "key"):
+                continue
+            for v in vals:
+                fwd.append((k, v))
+        fwd.append(("key", YOUTUBE_API_KEY))
+        target = f"https://www.googleapis.com/youtube/v3/{endpoint}?{urlencode(fwd)}"
+        req = Request(target, headers={"Referer": YOUTUBE_REFERER, "Accept": "application/json"})
+        try:
+            with urlopen(req, timeout=15) as resp:
+                raw = resp.read()
+                status = resp.status
+        except HTTPError as he:
+            raw = he.read()
+            status = he.code
+        except Exception as exc:
+            return self._json(502, {"error": {"message": f"upstream YouTube API error: {exc}"}})
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/health":
-            return self._json(200, {"ok": True})
+            return self._json(200, {"ok": True, "ytApi": bool(YOUTUBE_API_KEY)})
+        if u.path == "/yt-api":
+            return self._yt_api(parse_qs(u.query))
         if u.path == "/download":
             q = parse_qs(u.query)
             url = (q.get("url") or [""])[0]
