@@ -316,7 +316,8 @@ class Handler(BaseHTTPRequestHandler):
                     os.remove(RUNTIME_COOKIES_FILE)
             except OSError:
                 pass
-            return self._json(200, {"ok": True, "cookiesSaved": bool(active_cookies_file())})
+            saved = bool(active_cookies_file())
+            return self._json(200, {"ok": True, "cookiesSaved": saved, "cookies_saved": saved})
         txt = str(data.get("cookies") or "").strip()
         if len(txt) < 16:
             return self._json(400, {"error": "paste valid Netscape youtube.com cookies text"})
@@ -327,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
             os.chmod(RUNTIME_COOKIES_FILE, 0o600)
         except OSError:
             pass
-        return self._json(200, {"ok": True, "cookiesSaved": True})
+        return self._json(200, {"ok": True, "cookiesSaved": True, "cookies_saved": True})
 
     def do_DELETE(self):
         u = urlparse(self.path)
@@ -338,7 +339,8 @@ class Handler(BaseHTTPRequestHandler):
                 os.remove(RUNTIME_COOKIES_FILE)
         except OSError:
             pass
-        return self._json(200, {"ok": True, "cookiesSaved": bool(active_cookies_file())})
+        saved = bool(active_cookies_file())
+        return self._json(200, {"ok": True, "cookiesSaved": saved, "cookies_saved": saved})
 
     def _yt_api(self, q):
         endpoint = (q.get("endpoint") or [""])[0].strip()
@@ -375,10 +377,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/health":
+            saved = bool(active_cookies_file())
             return self._json(200, {
                 "ok": True,
                 "ytApi": bool(YOUTUBE_API_KEY),
-                "cookiesSaved": bool(active_cookies_file()),
+                "cookiesSaved": saved,
+                "cookies_saved": saved,
                 "potProvider": pot_server_alive(),
                 "lastDownload": LAST_DOWNLOAD_STATUS,
             })
