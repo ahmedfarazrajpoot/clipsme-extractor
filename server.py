@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -165,6 +166,42 @@ def _try_mirror_download(yt_id, out_path):
     return False
 
 
+POT_SCRIPT = "/opt/bgutil/server/build/main.js"
+_POT_PROC = None
+_POT_LOCK = threading.Lock()
+
+
+def ensure_pot_server():
+    """Start local bgutil-ytdlp-pot-provider Node server on 127.0.0.1:4416 if installed."""
+    global _POT_PROC
+    if not os.path.isfile(POT_SCRIPT) or not shutil.which("node"):
+        return False
+    with _POT_LOCK:
+        if _POT_PROC and _POT_PROC.poll() is None:
+            return True
+        try:
+            _POT_PROC = subprocess.Popen(
+                ["node", POT_SCRIPT, "--host", "127.0.0.1", "--port", "4416"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for _ in range(30):
+                if pot_server_alive():
+                    return True
+                time.sleep(0.1)
+        except Exception:
+            _POT_PROC = None
+    return pot_server_alive()
+
+
+def pot_server_alive():
+    try:
+        with socket.create_connection(("127.0.0.1", 4416), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
 def fetch(url, quality):
     """Download+merge url to cache, return (filename, error)."""
     global LAST_DOWNLOAD_STATUS
@@ -189,18 +226,27 @@ def fetch(url, quality):
                f"bestvideo[height<={quality}]+bestaudio/"
                f"best[height<={quality}]/best")
         is_yt = any(h in host for h in ("youtube.com", "youtu.be"))
-        client_attempts = [None, "youtube:player_client=tv,android_vr", "youtube:player_client=ios,mweb", "youtube:player_client=android_sdkless"] if (is_yt and not cookies_path) else [None]
+        if is_yt and not cookies_path:
+            ensure_pot_server()
+        has_node = bool(shutil.which("node"))
+        client_attempts = (
+            [None, "youtube:player_client=tv,android_vr", "youtube:player_client=web_safari,mweb", "youtube:player_client=ios"]
+            if (is_yt and not cookies_path) else ([None, "youtube:player_client=web_safari,web"] if is_yt else [None])
+        )
         last_err = "extractor failed"
         for ext_args in client_attempts:
             cmd = [
-                "yt-dlp", "--no-playlist", "--no-warnings",
-                "--user-agent", BROWSER_UA,
+                "yt-dlp", "-4", "--no-playlist", "--no-warnings",
                 "--sleep-requests", "1",
                 "--retries", "3",
                 "--no-check-certificates",
                 "-f", fmt, "--merge-output-format", "mp4",
                 "-o", os.path.join(CACHE_DIR, f"{key}.%(ext)s"),
             ]
+            if is_yt and has_node:
+                cmd += ["--js-runtimes", "node", "--remote-components", "ejs:github"]
+            if ext_args is None or "web" in ext_args:
+                cmd += ["--user-agent", BROWSER_UA]
             if ext_args:
                 cmd += ["--extractor-args", ext_args]
             if cookies_path:
@@ -333,6 +379,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "ytApi": bool(YOUTUBE_API_KEY),
                 "cookiesSaved": bool(active_cookies_file()),
+                "potProvider": pot_server_alive(),
                 "lastDownload": LAST_DOWNLOAD_STATUS,
             })
         if u.path == "/yt-api":
@@ -377,5 +424,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"clipsme extractor listening on :{PORT} (cache {CACHE_DIR})", flush=True)
+    pot_ok = ensure_pot_server()
+    print(f"clipsme extractor listening on :{PORT} (cache {CACHE_DIR}, pot={pot_ok})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
