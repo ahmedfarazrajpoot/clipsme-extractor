@@ -37,7 +37,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener, urlopen
 from urllib.error import HTTPError
 
 PORT = int(os.environ.get("PORT", "8080"))
@@ -155,6 +155,217 @@ def prune_cache():
 def _extract_yt_id(url):
     m = re.search(r"(?:youtu\.be/|v=|shorts/|embed/|live/)([A-Za-z0-9_-]{11})", url or "")
     return m.group(1) if m else ""
+
+
+_IT_VISITOR_VAL = ""
+_IT_VISITOR_AT = 0.0
+_IT_CONSENT_COOKIE = "CONSENT=YES+cb; SOCS=CAESEwgDEgk0OTM1MDE2NzEaAmVuIAEaBgiA_LyoBg; YSC=DwKYExXM6hI; VISITOR_INFO1_LIVE=oFPXFMrLYLo"
+_IT_CLIENTS = [
+    {
+        "clientName": "ANDROID_VR",
+        "clientVersion": "1.65.10",
+        "userAgent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        "apiKey": "",
+        "clientId": "28",
+    },
+    {
+        "clientName": "ANDROID",
+        "clientVersion": "20.10.38",
+        "userAgent": "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+        "apiKey": "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w",
+        "clientId": "3",
+    },
+    {
+        "clientName": "WEB",
+        "clientVersion": "2.20260508.01.0",
+        "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+        "apiKey": "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+        "clientId": "1",
+        "isWeb": True,
+    },
+]
+
+
+def _it_opener(proxy_url=""):
+    if proxy_url and proxy_url.lower().startswith(("http://", "https://")):
+        return build_opener(ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    return build_opener(HTTPHandler(), HTTPSHandler())
+
+
+def _it_visitor_data(opener):
+    global _IT_VISITOR_VAL, _IT_VISITOR_AT
+    now = time.time()
+    if _IT_VISITOR_VAL and now - _IT_VISITOR_AT < 14400:
+        return _IT_VISITOR_VAL
+    try:
+        req = Request(
+            "https://www.youtube.com",
+            headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        html = opener.open(req, timeout=8).read().decode("utf-8", "ignore")
+        m = re.search(r'"visitorData"\s*:\s*"([^"]+)"', html)
+        if m:
+            _IT_VISITOR_VAL = unquote(m.group(1))
+            _IT_VISITOR_AT = now
+            return _IT_VISITOR_VAL
+    except Exception:
+        pass
+    return _IT_VISITOR_VAL
+
+
+def _netscape_cookie_header(cookies_path):
+    if not cookies_path or not os.path.isfile(cookies_path):
+        return ""
+    pairs = []
+    try:
+        with open(cookies_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                cols = s.split("\t")
+                if len(cols) >= 7 and "youtube.com" in cols[0]:
+                    pairs.append(f"{cols[5]}={cols[6]}")
+    except OSError:
+        return ""
+    return "; ".join(pairs)
+
+
+def _sapisid_hash(cookie_str):
+    def get_val(name):
+        m = re.search(rf"(?:^|;\s*){re.escape(name)}=([^;]+)", cookie_str)
+        return m.group(1).strip() if m else ""
+    sid = get_val("SAPISID")
+    if not sid:
+        return ""
+    s1 = get_val("__Secure-1PAPISID") or sid
+    s3 = get_val("__Secure-3PAPISID") or sid
+    ts = int(time.time())
+    origin = "https://www.youtube.com"
+    h = lambda k: hashlib.sha1(f"{ts} {k} {origin}".encode()).hexdigest()
+    return f"SAPISIDHASH {ts}_{h(sid)}_u SAPISID1PHASH {ts}_{h(s1)}_u SAPISID3PHASH {ts}_{h(s3)}_u"
+
+
+def _it_stream_save(opener, stream_url, ua, out_path):
+    req = Request(stream_url, headers={"User-Agent": ua, "Origin": "https://www.youtube.com", "Referer": "https://www.youtube.com/"})
+    with opener.open(req, timeout=90) as resp, open(out_path, "wb") as wf:
+        shutil.copyfileobj(resp, wf)
+    return os.path.exists(out_path) and os.path.getsize(out_path) > 50_000
+
+
+def _try_innertube_2amb(yt_id, quality, out_path, cookies_path="", proxy_url=""):
+    """GitHub Krainium/kkdai 2AMB InnerTube extraction (sdkless ANDROID_VR/ANDROID + optional WEB SAPISIDHASH)."""
+    if not yt_id:
+        return False, ""
+    if proxy_url and not proxy_url.lower().startswith(("http://", "https://")):
+        return False, ""
+    opener = _it_opener(proxy_url)
+    visitor = _it_visitor_data(opener)
+    max_h = int(quality or 720)
+    cookie_hdr = _netscape_cookie_header(cookies_path) if cookies_path else ""
+    has_ffmpeg = bool(shutil.which("ffmpeg"))
+    last_reason = ""
+    for cl in _IT_CLIENTS:
+        is_web = bool(cl.get("isWeb"))
+        if is_web and not cookie_hdr:
+            continue
+        ctx_client = {
+            "clientName": cl["clientName"],
+            "clientVersion": cl["clientVersion"],
+            "userAgent": cl["userAgent"],
+            "hl": "en",
+            "gl": "US",
+            "timeZone": "UTC",
+            "utcOffsetMinutes": 0,
+        }
+        if visitor:
+            ctx_client["visitorData"] = visitor
+        if is_web:
+            ctx_client.update({"platform": "DESKTOP", "browserName": "Chrome", "browserVersion": "148.0.7778.96", "osName": "Windows", "osVersion": "10.0"})
+        body = {
+            "videoId": yt_id,
+            "params": "2AMB",
+            "context": {"client": ctx_client},
+            "playbackContext": {"contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}},
+            "racyCheckOk": True,
+            "contentCheckOk": True,
+        }
+        hdrs = {
+            "Content-Type": "application/json",
+            "User-Agent": cl["userAgent"],
+            "X-YouTube-Client-Name": cl["clientId"],
+            "X-YouTube-Client-Version": cl["clientVersion"],
+            "Origin": "https://www.youtube.com",
+            "Referer": "https://www.youtube.com/",
+            "Cookie": cookie_hdr if (is_web and cookie_hdr) else _IT_CONSENT_COOKIE,
+        }
+        if visitor:
+            hdrs["X-Goog-Visitor-Id"] = visitor
+        if is_web and cookie_hdr:
+            sh = _sapisid_hash(cookie_hdr)
+            if sh:
+                hdrs["Authorization"] = sh
+                hdrs["X-Origin"] = "https://www.youtube.com"
+                hdrs["X-Goog-AuthUser"] = "0"
+        try:
+            api_url = f"https://www.youtube.com/youtubei/v1/player?key={cl['apiKey']}&prettyPrint=false"
+            req = Request(api_url, data=json.dumps(body).encode(), headers=hdrs)
+            data = json.loads(opener.open(req, timeout=12).read().decode("utf-8", "ignore"))
+        except Exception as exc:
+            last_reason = str(exc)[:120]
+            continue
+        ps = data.get("playabilityStatus") or {}
+        if ps.get("status") != "OK":
+            last_reason = str(ps.get("reason") or ps.get("status") or "")[:160]
+            continue
+        sd = data.get("streamingData") or {}
+        muxed = [f for f in (sd.get("formats") or []) if f.get("url") and "mp4" in (f.get("mimeType") or "")]
+        adaptive = [f for f in (sd.get("adaptiveFormats") or []) if f.get("url")]
+        videos = [f for f in adaptive if (f.get("mimeType") or "").startswith("video/mp4") and int(f.get("height") or 0) <= max_h]
+        if not videos:
+            videos = [f for f in adaptive if (f.get("mimeType") or "").startswith("video/mp4")]
+        videos.sort(key=lambda f: (1 if "avc1" in (f.get("mimeType") or "") else 0, int(f.get("height") or 0), int(f.get("bitrate") or 0)), reverse=True)
+        audios = [f for f in adaptive if (f.get("mimeType") or "").startswith("audio/mp4")]
+        audios.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=True)
+        if has_ffmpeg and videos and audios:
+            v_tmp, a_tmp, m_tmp = out_path + ".it.v.mp4", out_path + ".it.a.m4a", out_path + ".it.tmp.mp4"
+            try:
+                if _it_stream_save(opener, videos[0]["url"], cl["userAgent"], v_tmp) and _it_stream_save(opener, audios[0]["url"], cl["userAgent"], a_tmp):
+                    res = subprocess.run(
+                        ["ffmpeg", "-y", "-i", v_tmp, "-i", a_tmp, "-c", "copy", "-movflags", "+faststart", m_tmp],
+                        capture_output=True, text=True, timeout=180,
+                    )
+                    if res.returncode == 0 and os.path.exists(m_tmp) and os.path.getsize(m_tmp) >= 100_000:
+                        os.replace(m_tmp, out_path)
+                        return True, ""
+            except Exception as exc:
+                last_reason = str(exc)[:120]
+            finally:
+                for p in (v_tmp, a_tmp, m_tmp):
+                    if os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+        if muxed:
+            muxed.sort(key=lambda f: int(f.get("height") or 0), reverse=True)
+            m_tmp = out_path + ".it.mux.mp4"
+            try:
+                if _it_stream_save(opener, muxed[0]["url"], cl["userAgent"], m_tmp) and os.path.getsize(m_tmp) >= 100_000:
+                    os.replace(m_tmp, out_path)
+                    return True, ""
+            except Exception as exc:
+                last_reason = str(exc)[:120]
+            finally:
+                if os.path.exists(m_tmp):
+                    try:
+                        os.remove(m_tmp)
+                    except OSError:
+                        pass
+    return False, last_reason
 
 
 def _try_mirror_download(yt_id, out_path):
@@ -296,6 +507,12 @@ def fetch(url, quality):
                f"best[height<={quality}]/best")
         is_yt = any(h in host for h in ("youtube.com", "youtu.be"))
         if is_yt:
+            yt_id = _extract_yt_id(url)
+            it_ok, it_reason = _try_innertube_2amb(yt_id, quality, out, cookies_path=cookies_path, proxy_url=proxy_url)
+            if it_ok:
+                prune_cache()
+                LAST_DOWNLOAD_STATUS = "OK"
+                return out, None
             ensure_pot_server()
         has_node = bool(shutil.which("node"))
         # Keep fallback bounded (<30s on bot-check) so browser fetch never hangs past HTTP timeout.
@@ -540,6 +757,7 @@ class Handler(BaseHTTPRequestHandler):
                 "proxySource": px_src,
                 "potProvider": pot_server_alive(),
                 "hasNode": bool(shutil.which("node")),
+                "hasFfmpeg": bool(shutil.which("ffmpeg")),
                 "hasPotScript": os.path.isfile(POT_SCRIPT),
                 "potErr": POT_LAST_ERR,
                 "ytdlpVersion": YTDLP_VERSION,
