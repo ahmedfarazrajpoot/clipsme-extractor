@@ -28,11 +28,13 @@ videos or videos they have permission to reuse.
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -481,9 +483,135 @@ def pot_server_alive():
         return False
 
 
+WARP_DIR = os.path.join(CACHE_DIR, "warp")
+WARP_SOCKS_PORT = 1080
+WARP_HTTP_PORT = 1081
+_WARP_PROC = None
+_WARP_LOCK = threading.Lock()
+WARP_LAST_ERR = ""
+LAST_IT_REASON = ""
+
+
+def warp_alive():
+    try:
+        with socket.create_connection(("127.0.0.1", WARP_HTTP_PORT), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_warp_proxy():
+    """Userspace Cloudflare WARP SOCKS5/HTTP tunnel (wgcf + wireproxy) — no root/NET_ADMIN needed."""
+    global _WARP_PROC, WARP_LAST_ERR
+    if warp_alive():
+        WARP_LAST_ERR = ""
+        return True
+    if platform.system() != "Linux" or platform.machine().lower() not in ("x86_64", "amd64"):
+        WARP_LAST_ERR = f"unsupported {platform.system()}/{platform.machine()}"
+        return False
+    with _WARP_LOCK:
+        if warp_alive():
+            WARP_LAST_ERR = ""
+            return True
+        if _WARP_PROC and _WARP_PROC.poll() is None:
+            for _ in range(25):
+                if warp_alive():
+                    WARP_LAST_ERR = ""
+                    return True
+                time.sleep(0.2)
+            return warp_alive()
+        try:
+            os.makedirs(WARP_DIR, exist_ok=True)
+            wgcf_bin = os.path.join(WARP_DIR, "wgcf")
+            wp_bin = os.path.join(WARP_DIR, "wireproxy")
+            if not os.path.isfile(wgcf_bin):
+                u = "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64"
+                with urlopen(Request(u, headers={"User-Agent": BROWSER_UA}), timeout=30) as r, open(wgcf_bin + ".tmp", "wb") as f:
+                    shutil.copyfileobj(r, f)
+                os.chmod(wgcf_bin + ".tmp", 0o755)
+                os.replace(wgcf_bin + ".tmp", wgcf_bin)
+            if not os.path.isfile(wp_bin):
+                u2 = "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz"
+                tgz = os.path.join(WARP_DIR, "wireproxy.tgz")
+                with urlopen(Request(u2, headers={"User-Agent": BROWSER_UA}), timeout=30) as r, open(tgz, "wb") as f:
+                    shutil.copyfileobj(r, f)
+                with tarfile.open(tgz, "r:gz") as tf:
+                    for m in tf.getmembers():
+                        if m.isfile() and os.path.basename(m.name) == "wireproxy":
+                            src = tf.extractfile(m)
+                            if src:
+                                with src, open(wp_bin + ".tmp", "wb") as dst:
+                                    shutil.copyfileobj(src, dst)
+                                os.chmod(wp_bin + ".tmp", 0o755)
+                                os.replace(wp_bin + ".tmp", wp_bin)
+                            break
+            prof = os.path.join(WARP_DIR, "wgcf-profile.conf")
+            if not os.path.isfile(prof):
+                r1 = subprocess.run([wgcf_bin, "register", "--accept-tos"], cwd=WARP_DIR, capture_output=True, text=True, timeout=25)
+                if r1.returncode != 0 and not os.path.isfile(os.path.join(WARP_DIR, "wgcf-account.toml")):
+                    WARP_LAST_ERR = f"wgcf register: {(r1.stderr or r1.stdout or '')[:120]}"
+                    return False
+                r2 = subprocess.run([wgcf_bin, "generate", "--keepalive"], cwd=WARP_DIR, capture_output=True, text=True, timeout=20)
+                if not os.path.isfile(prof):
+                    WARP_LAST_ERR = f"wgcf generate: {(r2.stderr or r2.stdout or '')[:120]}"
+                    return False
+            wp_conf = os.path.join(WARP_DIR, "wireproxy.conf")
+            raw_lines = []
+            with open(prof, "r", encoding="utf-8", errors="ignore") as pf:
+                for ln in pf:
+                    s = ln.strip()
+                    if s.startswith("Address = ") and "," in s:
+                        # Prefer IPv4 CIDR on containers lacking outbound IPv6
+                        ipv4 = [p.strip() for p in s.split("=", 1)[1].split(",") if ":" not in p]
+                        if ipv4:
+                            raw_lines.append("Address = " + ipv4[0])
+                            continue
+                    if s.startswith("AllowedIPs = ") and "," in s:
+                        ipv4_a = [p.strip() for p in s.split("=", 1)[1].split(",") if ":" not in p]
+                        if ipv4_a:
+                            raw_lines.append("AllowedIPs = " + ipv4_a[0])
+                            continue
+                    raw_lines.append(ln.rstrip("\r\n"))
+            raw_lines.extend([
+                "",
+                "[Resolve]",
+                "ResolveStrategy = ipv4",
+                "",
+                "[Socks5]",
+                f"BindAddress = 127.0.0.1:{WARP_SOCKS_PORT}",
+                "",
+                "[http]",
+                f"BindAddress = 127.0.0.1:{WARP_HTTP_PORT}",
+                "",
+            ])
+            with open(wp_conf, "w", encoding="utf-8") as wf:
+                wf.write("\n".join(raw_lines))
+            _WARP_PROC = subprocess.Popen(
+                [wp_bin, "-c", wp_conf],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(35):
+                if warp_alive():
+                    WARP_LAST_ERR = ""
+                    return True
+                if _WARP_PROC.poll() is not None:
+                    _, serr = _WARP_PROC.communicate(timeout=1)
+                    WARP_LAST_ERR = (serr or f"wireproxy exit {_WARP_PROC.returncode}").strip()[:160]
+                    _WARP_PROC = None
+                    return False
+                time.sleep(0.2)
+            WARP_LAST_ERR = "wireproxy bind timeout"
+        except Exception as exc:
+            WARP_LAST_ERR = str(exc)[:160]
+            _WARP_PROC = None
+    return warp_alive()
+
+
 def fetch(url, quality):
     """Download+merge url to cache, return (filename, error)."""
-    global LAST_DOWNLOAD_STATUS
+    global LAST_DOWNLOAD_STATUS, LAST_IT_REASON
     host = (urlparse(url).hostname or "").lower()
     if host not in ALLOWED_HOSTS:
         return None, "host not allowed"
@@ -506,13 +634,25 @@ def fetch(url, quality):
                f"bestvideo[height<={quality}]+bestaudio/"
                f"best[height<={quality}]/best")
         is_yt = any(h in host for h in ("youtube.com", "youtu.be"))
+        warp_socks = ""
         if is_yt:
             yt_id = _extract_yt_id(url)
             it_ok, it_reason = _try_innertube_2amb(yt_id, quality, out, cookies_path=cookies_path, proxy_url=proxy_url)
+            LAST_IT_REASON = it_reason
             if it_ok:
                 prune_cache()
                 LAST_DOWNLOAD_STATUS = "OK"
                 return out, None
+            if not proxy_url and ensure_warp_proxy():
+                warp_http = f"http://127.0.0.1:{WARP_HTTP_PORT}"
+                warp_socks = f"socks5h://127.0.0.1:{WARP_SOCKS_PORT}"
+                it_ok2, it_reason2 = _try_innertube_2amb(yt_id, quality, out, cookies_path="", proxy_url=warp_http)
+                if it_reason2:
+                    LAST_IT_REASON = "warp:" + it_reason2
+                if it_ok2:
+                    prune_cache()
+                    LAST_DOWNLOAD_STATUS = "OK"
+                    return out, None
             ensure_pot_server()
         has_node = bool(shutil.which("node"))
         # Keep fallback bounded (<30s on bot-check) so browser fetch never hangs past HTTP timeout.
@@ -547,10 +687,11 @@ def fetch(url, quality):
                 cmd += ["--user-agent", BROWSER_UA]
             if ext_args:
                 cmd += ["--extractor-args", ext_args]
-            if use_cookies and cookies_path:
+            if use_cookies and cookies_path and not (not proxy_url and warp_socks):
                 cmd += ["--cookies", cookies_path]
-            if proxy_url:
-                cmd += ["--proxy", proxy_url]
+            effective_proxy = proxy_url or warp_socks
+            if effective_proxy:
+                cmd += ["--proxy", effective_proxy]
             cmd += ["--", url]
             try:
                 run = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
@@ -760,6 +901,9 @@ class Handler(BaseHTTPRequestHandler):
                 "hasFfmpeg": bool(shutil.which("ffmpeg")),
                 "hasPotScript": os.path.isfile(POT_SCRIPT),
                 "potErr": POT_LAST_ERR,
+                "warpReady": warp_alive(),
+                "warpErr": WARP_LAST_ERR,
+                "lastItReason": LAST_IT_REASON,
                 "ytdlpVersion": YTDLP_VERSION,
                 "lastDownload": LAST_DOWNLOAD_STATUS,
             })
@@ -806,5 +950,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     pot_ok = ensure_pot_server()
+    threading.Thread(target=ensure_warp_proxy, daemon=True).start()
     print(f"clipsme extractor listening on :{PORT} (cache {CACHE_DIR}, pot={pot_ok})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
