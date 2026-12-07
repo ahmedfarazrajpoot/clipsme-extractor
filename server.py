@@ -47,6 +47,7 @@ COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
 ENV_COOKIES_TEXT = os.environ.get("YTDLP_COOKIES", "").strip()
 RUNTIME_COOKIES_FILE = os.path.join(CACHE_DIR, "yt_cookies.txt")
 PROXY = os.environ.get("YTDLP_PROXY", "").strip()
+RUNTIME_PROXY_FILE = os.path.join(CACHE_DIR, "yt_proxy.txt")
 YOUTUBE_API_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
 YOUTUBE_REFERER = os.environ.get("YOUTUBE_REFERER", "https://ahmedfarazrajpoot.github.io/clipsme/").strip()
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -108,6 +109,28 @@ def active_cookies_info():
 def active_cookies_file():
     path, _ = active_cookies_info()
     return path
+
+
+def active_proxy_info():
+    """Return (proxy_url, source_label). Reads YTDLP_PROXY env and runtime proxy file."""
+    env_px = os.environ.get("YTDLP_PROXY", "").strip()
+    rt_px = ""
+    if os.path.isfile(RUNTIME_PROXY_FILE):
+        try:
+            with open(RUNTIME_PROXY_FILE, "r", encoding="utf-8") as pf:
+                rt_px = pf.read().strip()
+        except OSError:
+            rt_px = ""
+    if rt_px:
+        return rt_px, "runtime"
+    if env_px:
+        return env_px, "env:YTDLP_PROXY"
+    return "", "none"
+
+
+def active_proxy_url():
+    px, _ = active_proxy_info()
+    return px
 
 
 def prune_cache():
@@ -183,27 +206,53 @@ def _try_mirror_download(yt_id, out_path):
 POT_SCRIPT = "/opt/bgutil/server/build/main.js"
 _POT_PROC = None
 _POT_LOCK = threading.Lock()
+POT_LAST_ERR = ""
+
+
+def _ytdlp_version():
+    try:
+        r = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True, timeout=5)
+        return (r.stdout or "").strip() or "unknown"
+    except Exception:
+        return "missing"
+
+
+YTDLP_VERSION = _ytdlp_version()
 
 
 def ensure_pot_server():
     """Start local bgutil-ytdlp-pot-provider Node server on 127.0.0.1:4416 if installed."""
-    global _POT_PROC
-    if not os.path.isfile(POT_SCRIPT) or not shutil.which("node"):
+    global _POT_PROC, POT_LAST_ERR
+    if not os.path.isfile(POT_SCRIPT):
+        POT_LAST_ERR = "pot script missing"
+        return False
+    if not shutil.which("node"):
+        POT_LAST_ERR = "node missing"
         return False
     with _POT_LOCK:
         if _POT_PROC and _POT_PROC.poll() is None:
+            POT_LAST_ERR = ""
             return True
         try:
             _POT_PROC = subprocess.Popen(
                 ["node", POT_SCRIPT, "--host", "127.0.0.1", "--port", "4416"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
             )
             for _ in range(30):
                 if pot_server_alive():
+                    POT_LAST_ERR = ""
                     return True
+                if _POT_PROC.poll() is not None:
+                    _, serr = _POT_PROC.communicate(timeout=1)
+                    POT_LAST_ERR = (serr or f"exited {_POT_PROC.returncode}").strip()[:160]
+                    _POT_PROC = None
+                    return False
                 time.sleep(0.1)
-        except Exception:
+            POT_LAST_ERR = "startup timeout"
+        except Exception as exc:
+            POT_LAST_ERR = str(exc)[:160]
             _POT_PROC = None
     return pot_server_alive()
 
@@ -235,20 +284,35 @@ def fetch(url, quality):
             LAST_DOWNLOAD_STATUS = "OK"
             return out, None
         cookies_path = active_cookies_file()
+        proxy_url = active_proxy_url()
         fmt = (f"bestvideo[height<={quality}][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
                f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
                f"bestvideo[height<={quality}]+bestaudio/"
                f"best[height<={quality}]/best")
         is_yt = any(h in host for h in ("youtube.com", "youtu.be"))
-        if is_yt and not cookies_path:
+        if is_yt:
             ensure_pot_server()
         has_node = bool(shutil.which("node"))
-        client_attempts = (
-            [None, "youtube:player_client=tv,android_vr", "youtube:player_client=web_safari,mweb", "youtube:player_client=ios"]
-            if (is_yt and not cookies_path) else ([None, "youtube:player_client=web_safari,web"] if is_yt else [None])
-        )
+        # Phase 1: owner cookies (only direct or owner-configured proxy); Phase 2: cookie-free PoToken/alternate clients.
+        client_attempts = []
+        if is_yt:
+            if cookies_path:
+                client_attempts.extend([
+                    (None, True),
+                    ("youtube:player_client=web_safari,web", True),
+                    ("youtube:player_client=tv", True),
+                ])
+            client_attempts.extend([
+                ("youtube:player_client=tv,android_vr", False),
+                ("youtube:player_client=web_safari,mweb", False),
+                ("youtube:player_client=ios", False),
+            ])
+            if not cookies_path:
+                client_attempts.insert(0, (None, False))
+        else:
+            client_attempts = [(None, bool(cookies_path))]
         last_err = "extractor failed"
-        for ext_args in client_attempts:
+        for ext_args, use_cookies in client_attempts:
             cmd = [
                 "yt-dlp", "-4", "--no-playlist", "--no-warnings",
                 "--sleep-requests", "1",
@@ -263,10 +327,10 @@ def fetch(url, quality):
                 cmd += ["--user-agent", BROWSER_UA]
             if ext_args:
                 cmd += ["--extractor-args", ext_args]
-            if cookies_path:
+            if use_cookies and cookies_path:
                 cmd += ["--cookies", cookies_path]
-            if PROXY:
-                cmd += ["--proxy", PROXY]
+            if proxy_url:
+                cmd += ["--proxy", proxy_url]
             cmd += ["--", url]
             try:
                 run = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
@@ -326,6 +390,35 @@ class Handler(BaseHTTPRequestHandler):
                 wf.write(raw)
             prune_cache()
             return self._json(200, {"ok": True, "file": f"{key}.mp4", "bytes": len(raw)})
+        if u.path == "/proxy":
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0 or length > 8192:
+                return self._json(400, {"error": "invalid payload size"})
+            try:
+                body = self.rfile.read(length).decode("utf-8", "ignore")
+                data = json.loads(body) if body.strip().startswith("{") else {"proxy": body}
+            except Exception:
+                return self._json(400, {"error": "invalid JSON body"})
+            if data.get("clear"):
+                if os.path.exists(RUNTIME_PROXY_FILE):
+                    try:
+                        os.remove(RUNTIME_PROXY_FILE)
+                    except OSError:
+                        pass
+                px, px_src = active_proxy_info()
+                return self._json(200, {"ok": True, "proxySaved": bool(px), "proxySource": px_src})
+            px_val = str(data.get("proxy") or "").strip()
+            if not re.match(r"^(https?|socks[45]h?)://[^\s]+$", px_val, re.I):
+                return self._json(400, {"error": "enter a valid proxy URL (http://, https://, or socks5://)"})
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(RUNTIME_PROXY_FILE, "w", encoding="utf-8") as pf:
+                pf.write(px_val + "\n")
+            try:
+                os.chmod(RUNTIME_PROXY_FILE, 0o600)
+            except OSError:
+                pass
+            px, px_src = active_proxy_info()
+            return self._json(200, {"ok": True, "proxySaved": bool(px), "proxySource": px_src})
         if u.path != "/cookies":
             return self._json(404, {"error": "not found"})
         length = int(self.headers.get("Content-Length") or "0")
@@ -377,6 +470,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         u = urlparse(self.path)
+        if u.path == "/proxy":
+            try:
+                if os.path.exists(RUNTIME_PROXY_FILE):
+                    os.remove(RUNTIME_PROXY_FILE)
+            except OSError:
+                pass
+            px, px_src = active_proxy_info()
+            return self._json(200, {"ok": True, "proxySaved": bool(px), "proxySource": px_src})
         if u.path != "/cookies":
             return self._json(404, {"error": "not found"})
         try:
@@ -424,6 +525,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/health":
             cpath, csrc = active_cookies_info()
             saved = bool(cpath)
+            px, px_src = active_proxy_info()
             return self._json(200, {
                 "ok": True,
                 "ytApi": bool(YOUTUBE_API_KEY),
@@ -431,7 +533,13 @@ class Handler(BaseHTTPRequestHandler):
                 "cookies_saved": saved,
                 "cookiesSource": csrc,
                 "cookiesPathSet": bool(os.environ.get("YTDLP_COOKIES_FILE", "").strip()),
+                "proxySaved": bool(px),
+                "proxySource": px_src,
                 "potProvider": pot_server_alive(),
+                "hasNode": bool(shutil.which("node")),
+                "hasPotScript": os.path.isfile(POT_SCRIPT),
+                "potErr": POT_LAST_ERR,
+                "ytdlpVersion": YTDLP_VERSION,
                 "lastDownload": LAST_DOWNLOAD_STATUS,
             })
         if u.path == "/yt-api":
