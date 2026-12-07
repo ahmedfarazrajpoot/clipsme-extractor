@@ -81,19 +81,33 @@ def video_key(url):
     return hashlib.sha256(url.encode()).hexdigest()[:16]
 
 
-def active_cookies_file():
-    if COOKIES_FILE and os.path.isfile(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 10:
-        return COOKIES_FILE
-    if ENV_COOKIES_TEXT and not os.path.isfile(RUNTIME_COOKIES_FILE):
+def active_cookies_info():
+    """Return (path, source_label) for runtime cookies. Reads YTDLP_COOKIES_FILE dynamically."""
+    env_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+    env_ok = bool(env_path and os.path.isfile(env_path) and os.path.getsize(env_path) > 10)
+    if not env_ok and ENV_COOKIES_TEXT and not os.path.isfile(RUNTIME_COOKIES_FILE):
         try:
             os.makedirs(CACHE_DIR, exist_ok=True)
             with open(RUNTIME_COOKIES_FILE, "w", encoding="utf-8") as cf:
                 cf.write(ENV_COOKIES_TEXT)
         except OSError:
             pass
-    if os.path.isfile(RUNTIME_COOKIES_FILE) and os.path.getsize(RUNTIME_COOKIES_FILE) > 10:
-        return RUNTIME_COOKIES_FILE
-    return ""
+    rt_ok = bool(os.path.isfile(RUNTIME_COOKIES_FILE) and os.path.getsize(RUNTIME_COOKIES_FILE) > 10)
+    if rt_ok and env_ok:
+        # Prefer explicit runtime upload if newer than Secret File mount
+        if os.path.getmtime(RUNTIME_COOKIES_FILE) > os.path.getmtime(env_path):
+            return RUNTIME_COOKIES_FILE, "runtime"
+        return env_path, f"env:{env_path}"
+    if env_ok:
+        return env_path, f"env:{env_path}"
+    if rt_ok:
+        return RUNTIME_COOKIES_FILE, "runtime"
+    return "", "none"
+
+
+def active_cookies_file():
+    path, _ = active_cookies_info()
+    return path
 
 
 def prune_cache():
@@ -300,6 +314,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path == "/upload":
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0 or length > 52428800:
+                return self._json(400, {"error": "invalid upload size"})
+            raw = self.rfile.read(length)
+            key = hashlib.sha256(raw).hexdigest()[:16]
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            out = os.path.join(CACHE_DIR, f"{key}.mp4")
+            with open(out, "wb") as wf:
+                wf.write(raw)
+            prune_cache()
+            return self._json(200, {"ok": True, "file": f"{key}.mp4", "bytes": len(raw)})
         if u.path != "/cookies":
             return self._json(404, {"error": "not found"})
         length = int(self.headers.get("Content-Length") or "0")
@@ -310,25 +336,44 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(body) if body.strip().startswith("{") else {"cookies": body}
         except Exception:
             return self._json(400, {"error": "invalid JSON body"})
+        env_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
         if data.get("clear"):
-            try:
-                if os.path.exists(RUNTIME_COOKIES_FILE):
-                    os.remove(RUNTIME_COOKIES_FILE)
-            except OSError:
-                pass
-            saved = bool(active_cookies_file())
-            return self._json(200, {"ok": True, "cookiesSaved": saved, "cookies_saved": saved})
+            for p in (RUNTIME_COOKIES_FILE, env_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            cpath, csrc = active_cookies_info()
+            saved = bool(cpath)
+            return self._json(200, {"ok": True, "cookiesSaved": saved, "cookies_saved": saved, "cookiesSource": csrc})
         txt = str(data.get("cookies") or "").strip()
         if len(txt) < 16:
             return self._json(400, {"error": "paste valid Netscape youtube.com cookies text"})
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        with open(RUNTIME_COOKIES_FILE, "w", encoding="utf-8") as cf:
-            cf.write(txt + "\n")
-        try:
-            os.chmod(RUNTIME_COOKIES_FILE, 0o600)
-        except OSError:
-            pass
-        return self._json(200, {"ok": True, "cookiesSaved": True, "cookies_saved": True})
+        written_path = ""
+        if env_path:
+            try:
+                os.makedirs(os.path.dirname(env_path) or ".", exist_ok=True)
+                with open(env_path, "w", encoding="utf-8") as cf:
+                    cf.write(txt + "\n")
+                try:
+                    os.chmod(env_path, 0o600)
+                except OSError:
+                    pass
+                written_path = env_path
+            except OSError:
+                written_path = ""
+        if not written_path:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(RUNTIME_COOKIES_FILE, "w", encoding="utf-8") as cf:
+                cf.write(txt + "\n")
+            try:
+                os.chmod(RUNTIME_COOKIES_FILE, 0o600)
+            except OSError:
+                pass
+            written_path = RUNTIME_COOKIES_FILE
+        cpath, csrc = active_cookies_info()
+        return self._json(200, {"ok": True, "cookiesSaved": bool(cpath), "cookies_saved": bool(cpath), "cookiesSource": csrc})
 
     def do_DELETE(self):
         u = urlparse(self.path)
@@ -377,12 +422,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/health":
-            saved = bool(active_cookies_file())
+            cpath, csrc = active_cookies_info()
+            saved = bool(cpath)
             return self._json(200, {
                 "ok": True,
                 "ytApi": bool(YOUTUBE_API_KEY),
                 "cookiesSaved": saved,
                 "cookies_saved": saved,
+                "cookiesSource": csrc,
+                "cookiesPathSet": bool(os.environ.get("YTDLP_COOKIES_FILE", "").strip()),
                 "potProvider": pot_server_alive(),
                 "lastDownload": LAST_DOWNLOAD_STATUS,
             })
