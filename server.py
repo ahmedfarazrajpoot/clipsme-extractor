@@ -162,10 +162,10 @@ def _try_mirror_download(yt_id, out_path):
         return False
     hdrs = {"User-Agent": BROWSER_UA, "Accept": "application/json"}
     candidates = []
-    for base in PIPED_MIRRORS:
+    for base in PIPED_MIRRORS[:2]:
         try:
             req = Request(f"{base}/streams/{yt_id}", headers=hdrs)
-            with urlopen(req, timeout=8) as resp:
+            with urlopen(req, timeout=4) as resp:
                 data = json.loads(resp.read().decode("utf-8", "ignore"))
             streams = [s for s in (data.get("videoStreams") or []) if not s.get("videoOnly") and (s.get("mimeType") or "").find("mp4") > -1 and s.get("url")]
             streams.sort(key=lambda s: int(s.get("height") or 0), reverse=True)
@@ -174,12 +174,12 @@ def _try_mirror_download(yt_id, out_path):
                 break
         except Exception:
             continue
-    for base in INVIDIOUS_MIRRORS:
+    for base in INVIDIOUS_MIRRORS[:2]:
         if candidates:
             break
         try:
             req = Request(f"{base}/api/v1/videos/{yt_id}", headers=hdrs)
-            with urlopen(req, timeout=8) as resp:
+            with urlopen(req, timeout=4) as resp:
                 data = json.loads(resp.read().decode("utf-8", "ignore"))
             streams = [s for s in (data.get("formatStreams") or []) if "mp4" in (s.get("type") or "") and s.get("url")]
             if streams:
@@ -211,7 +211,12 @@ POT_LAST_ERR = ""
 
 def _ytdlp_version():
     try:
-        r = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True, timeout=5)
+        import yt_dlp.version
+        return getattr(yt_dlp.version, "__version__", "unknown")
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True, timeout=10)
         return (r.stdout or "").strip() or "unknown"
     except Exception:
         return "missing"
@@ -293,36 +298,34 @@ def fetch(url, quality):
         if is_yt:
             ensure_pot_server()
         has_node = bool(shutil.which("node"))
-        # Phase 1: owner cookies (only direct or owner-configured proxy); Phase 2: cookie-free PoToken/alternate clients.
+        # Keep fallback bounded (<30s on bot-check) so browser fetch never hangs past HTTP timeout.
         client_attempts = []
         if is_yt:
             if cookies_path:
+                client_attempts.append((None, True))
+                if proxy_url or pot_server_alive():
+                    client_attempts.append(("youtube:player_client=web_safari,web", True))
+                client_attempts.append(("youtube:player_client=tv,android_vr", False))
+            else:
                 client_attempts.extend([
-                    (None, True),
-                    ("youtube:player_client=web_safari,web", True),
-                    ("youtube:player_client=tv", True),
+                    (None, False),
+                    ("youtube:player_client=tv,android_vr", False),
+                    ("youtube:player_client=web_safari,mweb", False),
                 ])
-            client_attempts.extend([
-                ("youtube:player_client=tv,android_vr", False),
-                ("youtube:player_client=web_safari,mweb", False),
-                ("youtube:player_client=ios", False),
-            ])
-            if not cookies_path:
-                client_attempts.insert(0, (None, False))
         else:
             client_attempts = [(None, bool(cookies_path))]
         last_err = "extractor failed"
         for ext_args, use_cookies in client_attempts:
             cmd = [
                 "yt-dlp", "-4", "--no-playlist", "--no-warnings",
-                "--sleep-requests", "1",
-                "--retries", "3",
+                "--socket-timeout", "10",
+                "--retries", "2",
                 "--no-check-certificates",
                 "-f", fmt, "--merge-output-format", "mp4",
                 "-o", os.path.join(CACHE_DIR, f"{key}.%(ext)s"),
             ]
             if is_yt and has_node:
-                cmd += ["--js-runtimes", "node", "--remote-components", "ejs:github"]
+                cmd += ["--js-runtimes", "node"]
             if ext_args is None or "web" in ext_args:
                 cmd += ["--user-agent", BROWSER_UA]
             if ext_args:
