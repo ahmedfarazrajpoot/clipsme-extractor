@@ -257,7 +257,7 @@ def _sapisid_hash(cookie_str):
 
 def _it_stream_save(opener, stream_url, ua, out_path):
     req = Request(stream_url, headers={"User-Agent": ua, "Origin": "https://www.youtube.com", "Referer": "https://www.youtube.com/"})
-    with opener.open(req, timeout=90) as resp, open(out_path, "wb") as wf:
+    with opener.open(req, timeout=25) as resp, open(out_path, "wb") as wf:
         shutil.copyfileobj(resp, wf)
     return os.path.exists(out_path) and os.path.getsize(out_path) > 50_000
 
@@ -613,6 +613,22 @@ def ensure_warp_proxy():
     return warp_alive()
 
 
+def reset_warp_proxy():
+    global _WARP_PROC
+    with _WARP_LOCK:
+        if _WARP_PROC and _WARP_PROC.poll() is None:
+            try:
+                _WARP_PROC.terminate()
+                _WARP_PROC.wait(timeout=2)
+            except Exception:
+                try:
+                    _WARP_PROC.kill()
+                except Exception:
+                    pass
+        _WARP_PROC = None
+    return ensure_warp_proxy()
+
+
 def fetch(url, quality):
     """Download+merge url to cache, return (filename, error)."""
     global LAST_DOWNLOAD_STATUS, LAST_IT_REASON
@@ -651,6 +667,9 @@ def fetch(url, quality):
                 warp_http = f"http://127.0.0.1:{WARP_HTTP_PORT}"
                 warp_socks = f"socks5h://127.0.0.1:{WARP_SOCKS_PORT}"
                 it_ok2, it_reason2 = _try_innertube_2amb(yt_id, quality, out, cookies_path="", proxy_url=warp_http)
+                if not it_ok2 and it_reason2 and "timed out" in it_reason2.lower():
+                    if reset_warp_proxy():
+                        it_ok2, it_reason2 = _try_innertube_2amb(yt_id, quality, out, cookies_path="", proxy_url=warp_http)
                 if it_reason2:
                     LAST_IT_REASON = "warp:" + it_reason2
                 if it_ok2:
@@ -1065,9 +1084,16 @@ def method1_analyze(url="", file_name="", min_len=15.0, max_len=45.0, count=10, 
         yt_id = _extract_yt_id(url)
         if yt_id:
             info, segments = _fetch_yt_info_and_captions(yt_id, lang)
-        p, _ = fetch(url, "720")
-        if p and os.path.isfile(p):
-            src_path = p
+        # Reuse cached video if already downloaded; only trigger download when no duration/info was resolved.
+        for q_try in ("720", "360"):
+            ck = os.path.join(CACHE_DIR, f"{video_key(url + '|' + q_try)}.mp4")
+            if os.path.isfile(ck) and os.path.getsize(ck) > 100_000:
+                src_path = ck
+                break
+        if not src_path and not (info and info.get("duration")):
+            p, _ = fetch(url, "360")
+            if p and os.path.isfile(p):
+                src_path = p
     if src_path and not segments:
         segments, whisper_used = _transcribe_with_whisper_if_available(src_path)
     rms_data = _analyze_audio_rms(src_path) if src_path else None
