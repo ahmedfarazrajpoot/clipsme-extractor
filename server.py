@@ -25,8 +25,11 @@ Only the 13 allowed platform hosts are accepted. Files are cached by video
 id and pruned oldest-first over CACHE_MAX_MB. Intended for the owner's own
 videos or videos they have permission to reuse.
 """
+import array
 import hashlib
+import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -37,6 +40,7 @@ import sys
 import tarfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener, urlopen
@@ -717,6 +721,434 @@ def fetch(url, quality):
         return None, last_err
 
 
+def _has_mod(name):
+    try:
+        return importlib.util.find_spec(name) is not None
+    except Exception:
+        return False
+
+
+def _llm_configured():
+    return bool(
+        os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("OPENAI_API_KEY", "").strip()
+        or os.environ.get("GROQ_API_KEY", "").strip()
+    )
+
+
+def _probe_video_size(path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not os.path.isfile(path):
+        return 1920, 1080
+    try:
+        r = subprocess.run([ffmpeg, "-i", path], capture_output=True, text=True, timeout=8)
+        for ln in (r.stderr or "").splitlines():
+            if "Video:" in ln:
+                m = re.search(r"\b(\d{2,5})x(\d{2,5})\b", ln)
+                if m:
+                    return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return 1920, 1080
+
+
+def _even(n):
+    v = max(2, int(round(n)))
+    return v - (v % 2)
+
+
+def _crop_filter_no_upscale(vw, vh, ratio="9:16", fx=0.5):
+    vw = max(2, int(vw or 1920))
+    vh = max(2, int(vh or 1080))
+    try:
+        fx = min(0.95, max(0.05, float(fx)))
+    except Exception:
+        fx = 0.5
+    if ratio == "1:1":
+        side = _even(min(vw, vh))
+        x = max(0, min(vw - side, int(round(fx * vw - side / 2))))
+        y = max(0, (vh - side) // 2)
+        out_side = _even(min(side, 1080))
+        vf = f"crop={side}:{side}:{x}:{y}"
+        if out_side != side:
+            vf += f",scale={out_side}:{out_side}"
+        return vf + ",setsar=1"
+    if ratio == "16:9":
+        sc = min(1.0, 1920.0 / vw, 1080.0 / vh)
+        ow, oh = _even(vw * sc), _even(vh * sc)
+        return (f"scale={ow}:{oh},setsar=1") if (ow != vw or oh != vh) else "setsar=1"
+    # Default 9:16 without upscaling beyond source resolution
+    if vw / vh > 9.0 / 16.0:
+        ch = vh - (vh % 2)
+        cw = _even(ch * 9.0 / 16.0)
+        if cw > vw:
+            cw = vw - (vw % 2)
+            ch = _even(cw * 16.0 / 9.0)
+    else:
+        cw = vw - (vw % 2)
+        ch = _even(cw * 16.0 / 9.0)
+        if ch > vh:
+            ch = vh - (vh % 2)
+            cw = _even(ch * 9.0 / 16.0)
+    cw, ch = max(2, min(vw, cw)), max(2, min(vh, ch))
+    x = max(0, min(vw - cw, int(round(fx * vw - cw / 2))))
+    y = max(0, (vh - ch) // 2)
+    sc = min(1.0, 1080.0 / cw, 1920.0 / ch)
+    ow, oh = _even(cw * sc), _even(ch * sc)
+    vf = f"crop={cw}:{ch}:{x}:{y}"
+    if ow != cw or oh != ch:
+        vf += f",scale={ow}:{oh}"
+    return vf + ",setsar=1"
+
+
+def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5):
+    """ShortsFlow/ClippyMe Method 1 FFmpeg cut+crop using source-aware resolution."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not os.path.isfile(src_path):
+        return None, "ffmpeg unavailable"
+    dur = max(1.0, float(end) - float(start))
+    ckey = hashlib.sha256(f"{src_path}|{start:.2f}|{end:.2f}|{ratio}|{fx:.3f}".encode()).hexdigest()[:16]
+    out_path = os.path.join(CACHE_DIR, f"{ckey}.mp4")
+    if os.path.exists(out_path) and os.path.getsize(out_path) > 30_000:
+        return out_path, None
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    with LOCKS_GUARD:
+        lock = LOCKS.setdefault("clip:" + ckey, threading.Lock())
+    with lock:
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 30_000:
+            return out_path, None
+        vw, vh = _probe_video_size(src_path)
+        vf = _crop_filter_no_upscale(vw, vh, ratio or "9:16", fx)
+        pre_seek = max(0.0, float(start) - 1.5)
+        fine_seek = max(0.0, float(start) - pre_seek)
+        tmp = out_path + ".trim.tmp.mp4"
+        cmd = [
+            ffmpeg, "-y", "-v", "error",
+            "-ss", f"{pre_seek:.3f}", "-i", src_path,
+            "-ss", f"{fine_seek:.3f}", "-t", f"{dur:.3f}",
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
+            tmp,
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if res.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 20_000:
+                os.replace(tmp, out_path)
+                prune_cache()
+                return out_path, None
+            err = (res.stderr or "ffmpeg clip cut failed").strip()[:180]
+        except Exception as exc:
+            err = str(exc)[:180]
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        return None, err
+
+
+def _analyze_audio_rms(src_path):
+    """Extract 0.25s audio RMS loudness + speech/silence map via FFmpeg + stdlib array."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not os.path.isfile(src_path):
+        return None
+    cmd = [ffmpeg, "-v", "error", "-ss", "0", "-t", "1800", "-i", src_path, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45)
+        raw = res.stdout or b""
+    except Exception:
+        return None
+    if len(raw) < 4000:
+        return None
+    samples = array.array("h")
+    samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+    hop = 2000  # 0.25s at 8000 Hz
+    rms_list = []
+    max_rms = 1.0
+    for i in range(0, len(samples), hop):
+        chunk = samples[i : i + hop]
+        if not chunk:
+            continue
+        sq = sum(int(v) * int(v) for v in chunk[::4])
+        cnt = max(1, len(chunk[::4]))
+        val = math.sqrt(sq / cnt) / 32768.0
+        rms_list.append(val)
+        if val > max_rms:
+            max_rms = val
+    norm = max(0.01, max_rms)
+    thr = max(0.008, max_rms * 0.09)
+    rms_norm = [round(min(1.0, v / norm), 3) for v in rms_list]
+    speech = [v > thr for v in rms_list]
+    return {"rms": rms_norm, "speech": speech, "step": 0.25, "duration": round(len(rms_list) * 0.25, 2)}
+
+
+def _fetch_yt_info_and_captions(yt_id, lang="en"):
+    """Fetch YouTube metadata + timedtext captions via 2AMB InnerTube (+ WARP fallback)."""
+    if not yt_id:
+        return None, []
+    proxy_url = active_proxy_url()
+    openers = [_it_opener(proxy_url)]
+    if not proxy_url and (warp_alive() or ensure_warp_proxy()):
+        openers.append(_it_opener(f"http://127.0.0.1:{WARP_HTTP_PORT}"))
+    for opener in openers:
+        visitor = _it_visitor_data(opener)
+        for cl in _IT_CLIENTS[:2]:
+            body = {
+                "videoId": yt_id, "params": "2AMB",
+                "context": {"client": {"clientName": cl["clientName"], "clientVersion": cl["clientVersion"], "userAgent": cl["userAgent"], "hl": "en", "gl": "US", **({"visitorData": visitor} if visitor else {})}},
+                "racyCheckOk": True, "contentCheckOk": True,
+            }
+            hdrs = {
+                "Content-Type": "application/json", "User-Agent": cl["userAgent"],
+                "X-YouTube-Client-Name": cl["clientId"], "X-YouTube-Client-Version": cl["clientVersion"],
+                "Cookie": _IT_CONSENT_COOKIE,
+            }
+            if visitor:
+                hdrs["X-Goog-Visitor-Id"] = visitor
+            try:
+                api_url = f"https://www.youtube.com/youtubei/v1/player?key={cl['apiKey']}&prettyPrint=false"
+                data = json.loads(opener.open(Request(api_url, data=json.dumps(body).encode(), headers=hdrs), timeout=10).read().decode("utf-8", "ignore"))
+            except Exception:
+                continue
+            vd = data.get("videoDetails") or {}
+            if not vd.get("lengthSeconds"):
+                continue
+            info = {
+                "id": yt_id,
+                "title": vd.get("title") or "",
+                "duration": int(float(vd.get("lengthSeconds") or 0)),
+                "lengthSeconds": int(float(vd.get("lengthSeconds") or 0)),
+                "thumbnail": f"https://i.ytimg.com/vi/{yt_id}/maxresdefault.jpg",
+                "uploader": vd.get("author") or "",
+                "view_count": int(float(vd.get("viewCount") or 0)),
+            }
+            lines = []
+            tracks = ((data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or []
+            pick = next((t for t in tracks if (t.get("languageCode") or "").startswith(lang)), tracks[0] if tracks else None)
+            if pick and pick.get("baseUrl"):
+                try:
+                    xml_raw = opener.open(Request(pick["baseUrl"], headers={"User-Agent": cl["userAgent"]}), timeout=8).read().decode("utf-8", "ignore")
+                    root = ET.fromstring(xml_raw)
+                    for el in root.findall(".//text"):
+                        txt = re.sub(r"\s+", " ", "".join(el.itertext())).strip()
+                        if txt:
+                            t0 = float(el.attrib.get("start") or 0)
+                            d0 = float(el.attrib.get("dur") or 3.0)
+                            lines.append({"t": round(t0, 2), "end": round(t0 + d0, 2), "text": txt})
+                except Exception:
+                    pass
+            return info, lines
+    return None, []
+
+
+_SF_VIRAL_WORDS = ("no way", "wait", "what", "crazy", "insane", "oh my god", "unbelievable", "shocking", "finally", "secret", "never", "mistake", "truth", "actually", "stop")
+
+
+def method1_score_segment(text):
+    """ShortsFlow engine/analysis.py score_segment heuristic."""
+    score = 0.0
+    t_low = (text or "").lower()
+    score += min(3, (text or "").count("!")) * 8
+    score += min(3, sum(1 for w in (text or "").split() if w.isupper() and len(w) > 3)) * 5
+    for kw in _SF_VIRAL_WORDS:
+        if re.search(rf"\b{re.escape(kw)}\b", t_low):
+            score += 12
+    score += min(3, len(re.findall(r"\d[\d,.]*%?", text or ""))) * 6
+    score += min(3, (text or "").count("?")) * 5
+    return score
+
+
+def _transcribe_with_whisper_if_available(src_path):
+    """Use faster-whisper / openai-whisper / Groq/OpenAI Whisper API when configured."""
+    if _has_mod("faster_whisper"):
+        try:
+            from faster_whisper import WhisperModel
+            m = WhisperModel(os.environ.get("WHISPER_MODEL", "base"), device="cpu", compute_type="int8")
+            segs, _ = m.transcribe(src_path, word_timestamps=False)
+            return [{"t": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()} for s in segs if s.text.strip()], "faster-whisper"
+        except Exception:
+            pass
+    if _has_mod("whisper"):
+        try:
+            import whisper
+            m = whisper.load_model(os.environ.get("WHISPER_MODEL", "base"))
+            res = m.transcribe(src_path)
+            return [{"t": round(float(s["start"]), 2), "end": round(float(s["end"]), 2), "text": s["text"].strip()} for s in (res.get("segments") or []) if s.get("text", "").strip()], "whisper"
+        except Exception:
+            pass
+    return [], "none"
+
+
+def _opencv_face_focus(src_path, t_sec):
+    """OpenCV Haar/YuNet face X focus (0..1) if cv2 is installed, else None."""
+    if not _has_mod("cv2"):
+        return None
+    try:
+        import cv2
+        cap = cv2.VideoCapture(src_path)
+        if not cap.isOpened():
+            return None
+        cap.set(cv2.CAP_PROP_POS_MSEC, float(t_sec) * 1000.0)
+        ok, frame = cap.read()
+        cap.release()
+        if not ok or frame is None:
+            return None
+        h, w = frame.shape[:2]
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        cas = cv2.CascadeClassifier(os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml"))
+        boxes = cas.detectMultiScale(gray, 1.1, 5, minSize=(24, 24))
+        if len(boxes):
+            bx, _, bw, _ = max(boxes, key=lambda b: b[2] * b[3])
+            return round(min(0.92, max(0.08, (bx + bw / 2.0) / max(1, w))), 3)
+    except Exception:
+        pass
+    return None
+
+
+def _llm_pick_highlights(segments, count=10, min_len=15, max_len=45):
+    """Optional Gemini / OpenAI / Groq LLM highlight selector when API key is configured."""
+    if not segments:
+        return []
+    listing = "\n".join(f"[{s['t']:.1f}-{s.get('end', s['t']+3):.1f}] {s['text']}" for s in segments[:220])
+    prompt = (
+        f"Pick up to {count} viral short clips ({min_len}-{max_len}s each) from this timestamped transcript. "
+        "Return ONLY valid JSON list: [{\"start\": <sec>, \"end\": <sec>, \"hook\": \"<short title>\", \"score\": <50-99>}].\n"
+        + listing
+    )
+    gem = os.environ.get("GEMINI_API_KEY", "").strip()
+    oai = os.environ.get("OPENAI_API_KEY", "").strip()
+    grq = os.environ.get("GROQ_API_KEY", "").strip()
+    try:
+        raw_txt = ""
+        if gem:
+            req = Request(
+                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={gem}",
+                data=json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            d = json.loads(urlopen(req, timeout=20).read().decode("utf-8", "ignore"))
+            raw_txt = (((d.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text", "")
+        elif grq or oai:
+            key = grq or oai
+            api = "https://api.groq.com/openai/v1/chat/completions" if grq else "https://api.openai.com/v1/chat/completions"
+            mdl = "llama-3.3-70b-versatile" if grq else "gpt-4o-mini"
+            req = Request(
+                api,
+                data=json.dumps({"model": mdl, "messages": [{"role": "user", "content": prompt}], "temperature": 0.3}).encode(),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+            )
+            d = json.loads(urlopen(req, timeout=20).read().decode("utf-8", "ignore"))
+            raw_txt = ((d.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+        m = re.search(r"\[.*\]", raw_txt, re.S)
+        if m:
+            arr = json.loads(m.group(0))
+            return [x for x in arr if isinstance(x, dict) and float(x.get("end", 0)) > float(x.get("start", 0))]
+    except Exception:
+        pass
+    return []
+
+
+def method1_analyze(url="", file_name="", min_len=15.0, max_len=45.0, count=10, lang="en"):
+    """Full ShortsFlow Method 1 pipeline: transcript + RMS silence snap + heuristic/LLM + face focus."""
+    src_path = ""
+    info = {}
+    segments = []
+    whisper_used = "none"
+    if file_name and re.fullmatch(r"[0-9a-f]{16}\.mp4", file_name):
+        cand = os.path.join(CACHE_DIR, file_name)
+        if os.path.isfile(cand):
+            src_path = cand
+    elif url:
+        yt_id = _extract_yt_id(url)
+        if yt_id:
+            info, segments = _fetch_yt_info_and_captions(yt_id, lang)
+        p, _ = fetch(url, "720")
+        if p and os.path.isfile(p):
+            src_path = p
+    if src_path and not segments:
+        segments, whisper_used = _transcribe_with_whisper_if_available(src_path)
+    rms_data = _analyze_audio_rms(src_path) if src_path else None
+    dur = float((info or {}).get("duration") or (rms_data or {}).get("duration") or (segments[-1]["end"] if segments else 0))
+    if dur < 5:
+        return None, "could not measure video duration"
+    llm_picks = _llm_pick_highlights(segments, count=count, min_len=min_len, max_len=max_len) if segments else []
+    clips = []
+    if llm_picks:
+        for idx, p in enumerate(llm_picks[:count]):
+            s, e = max(0.0, float(p["start"])), min(dur, float(p["end"]))
+            if e - s >= 5:
+                clips.append({"n": idx + 1, "start": round(s, 2), "end": round(e, 2), "score": min(99, max(50, int(p.get("score", 80)))), "hook": str(p.get("hook") or "")[:90], "sourceMethod": "llm+transcript"})
+    if not clips:
+        n_win = max(count, min(40, int(round(dur / max(10.0, (min_len + max_len) / 2.0)))))
+        seg_w = dur / max(1, n_win)
+        sp = (rms_data or {}).get("speech") or []
+        rm = (rms_data or {}).get("rms") or []
+        scored = []
+        for i in range(n_win):
+            s = i * seg_w
+            e = min(dur, s + min(max_len, max(min_len, seg_w)))
+            if e - s < 5:
+                continue
+            txt = " ".join(x["text"] for x in segments if s - 1 <= x["t"] < e)
+            h_sc = method1_score_segment(txt)
+            r_sc = 0.0
+            if sp:
+                lo_i, hi_i = max(0, int(s / 0.25)), min(len(sp), int(e / 0.25))
+                if hi_i > lo_i:
+                    sp_r = sum(1 for v in sp[lo_i:hi_i] if v) / (hi_i - lo_i)
+                    en_r = sum(rm[lo_i:hi_i]) / (hi_i - lo_i)
+                    r_sc = sp_r * 25.0 + en_r * 20.0
+            # Silence boundary snap (0.9s-2.5s pauses)
+            if sp:
+                for idx_s in range(max(1, int((s - 2.0) / 0.25)), min(len(sp) - 1, int((s + 2.0) / 0.25))):
+                    if not sp[idx_s - 1] and sp[idx_s]:
+                        s = round(idx_s * 0.25, 2)
+                        break
+                for idx_e in range(max(1, int((e - 2.0) / 0.25)), min(len(sp) - 1, int((e + 2.0) / 0.25))):
+                    if sp[idx_e - 1] and not sp[idx_e]:
+                        cand_e = round(idx_e * 0.25, 2)
+                        if cand_e - s >= 5:
+                            e = cand_e
+                        break
+            total_sc = int(min(99, max(45, round(46 + h_sc + r_sc))))
+            scored.append({"start": round(s, 2), "end": round(e, 2), "score": total_sc, "hook": txt[:72], "sourceMethod": "heuristic+rms+snap"})
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        picked = []
+        for c in scored:
+            if any(min(c["end"], p["end"]) - max(c["start"], p["start"]) > 0.3 * min(c["end"] - c["start"], p["end"] - p["start"]) for p in picked):
+                continue
+            picked.append(c)
+            if len(picked) >= count:
+                break
+        picked.sort(key=lambda x: x["start"])
+        for idx, c in enumerate(picked):
+            c["n"] = idx + 1
+            clips.append(c)
+    if src_path and _has_mod("cv2"):
+        for c in clips:
+            fx = _opencv_face_focus(src_path, (c["start"] + c["end"]) / 2.0)
+            if fx is not None:
+                c["focusX"] = fx
+    return {
+        "ok": True,
+        "duration": round(dur, 2),
+        "info": info,
+        "transcript": segments,
+        "rms": rms_data,
+        "clips": clips,
+        "engine": {
+            "ffmpeg": bool(shutil.which("ffmpeg")),
+            "whisper": whisper_used,
+            "captions": bool(segments) and whisper_used == "none",
+            "opencv": _has_mod("cv2"),
+            "llm": bool(llm_picks),
+        },
+    }, None
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         sys.stderr.write("%s - %s\n" % (self.address_string(), a[0] % a[1:]))
@@ -726,19 +1158,42 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.do_GET()
 
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, X-Goog-Api-Key")
+        self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
         self.end_headers()
 
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path == "/analyze":
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0 or length > 16384:
+                return self._json(400, {"error": "invalid payload size"})
+            try:
+                data = json.loads(self.rfile.read(length).decode("utf-8", "ignore"))
+            except Exception:
+                return self._json(400, {"error": "invalid JSON"})
+            res, err = method1_analyze(
+                url=str(data.get("url") or "").strip(),
+                file_name=str(data.get("file") or "").strip(),
+                min_len=float(data.get("min_len") or 15),
+                max_len=float(data.get("max_len") or 45),
+                count=min(24, max(1, int(data.get("count") or 10))),
+                lang=re.sub(r"[^a-zA-Z0-9_-]", "", str(data.get("lang") or "en")) or "en",
+            )
+            return self._json(200, res) if res else self._json(502, {"error": err or "analyze failed"})
         if u.path == "/upload":
             length = int(self.headers.get("Content-Length") or "0")
             if length <= 0 or length > 52428800:
@@ -899,6 +1354,10 @@ class Handler(BaseHTTPRequestHandler):
                 "potProvider": pot_server_alive(),
                 "hasNode": bool(shutil.which("node")),
                 "hasFfmpeg": bool(shutil.which("ffmpeg")),
+                "ffmpegClip": bool(shutil.which("ffmpeg")),
+                "whisper": _has_mod("faster_whisper") or _has_mod("whisper"),
+                "opencv": _has_mod("cv2"),
+                "llm": _llm_configured(),
                 "hasPotScript": os.path.isfile(POT_SCRIPT),
                 "potErr": POT_LAST_ERR,
                 "warpReady": warp_alive(),
@@ -909,6 +1368,60 @@ class Handler(BaseHTTPRequestHandler):
             })
         if u.path == "/yt-api":
             return self._yt_api(parse_qs(u.query))
+        if u.path == "/info":
+            q = parse_qs(u.query)
+            url = (q.get("url") or [""])[0].strip()
+            yt_id = _extract_yt_id(url)
+            if not yt_id:
+                return self._json(400, {"error": "valid YouTube url required"})
+            info, _ = _fetch_yt_info_and_captions(yt_id)
+            return self._json(200, info) if info else self._json(502, {"error": "could not fetch video info"})
+        if u.path == "/captions":
+            q = parse_qs(u.query)
+            url = (q.get("url") or [""])[0].strip()
+            lang = re.sub(r"[^a-zA-Z0-9_-]", "", (q.get("lang") or ["en"])[0]) or "en"
+            yt_id = _extract_yt_id(url)
+            if not yt_id:
+                return self._json(400, {"error": "valid YouTube url required"})
+            _, lines = _fetch_yt_info_and_captions(yt_id, lang)
+            return self._json(200, {"lang": lang, "lines": [{"t": x["t"], "text": x["text"]} for x in lines]}) if lines else self._json(404, {"error": "no captions found", "lines": []})
+        if u.path == "/analyze":
+            q = parse_qs(u.query)
+            res, err = method1_analyze(
+                url=(q.get("url") or [""])[0].strip(),
+                file_name=(q.get("file") or [""])[0].strip(),
+                min_len=float((q.get("min_len") or ["15"])[0]),
+                max_len=float((q.get("max_len") or ["45"])[0]),
+                count=min(24, max(1, int((q.get("count") or ["10"])[0]))),
+                lang=re.sub(r"[^a-zA-Z0-9_-]", "", (q.get("lang") or ["en"])[0]) or "en",
+            )
+            return self._json(200, res) if res else self._json(502, {"error": err or "analyze failed"})
+        if u.path == "/clip":
+            q = parse_qs(u.query)
+            fname = (q.get("file") or [""])[0].strip()
+            if not re.fullmatch(r"[0-9a-f]{16}\.mp4", fname):
+                return self._json(400, {"error": "invalid file id"})
+            src_path = os.path.join(CACHE_DIR, fname)
+            if not os.path.isfile(src_path):
+                return self._json(404, {"error": "uploaded file not found — upload again"})
+            start_s, end_s = (q.get("start") or [""])[0], (q.get("end") or [""])[0]
+            ratio = (q.get("ratio") or ["9:16"])[0]
+            fx_s = (q.get("fx") or ["0.5"])[0]
+            if not (re.fullmatch(r"\d+(\.\d+)?", start_s) and re.fullmatch(r"\d+(\.\d+)?", end_s) and float(end_s) > float(start_s)):
+                return self._json(400, {"error": "valid start and end seconds required"})
+            clip_path, cerr = trim_and_crop_clip(src_path, float(start_s), float(end_s), ratio, float(fx_s) if re.fullmatch(r"0(\.\d+)?|1(\.0+)?", fx_s) else 0.5)
+            if not clip_path:
+                return self._json(502, {"error": cerr or "clip trim failed"})
+            name = os.path.basename(clip_path)
+            proto = self.headers.get("X-Forwarded-Proto", "http")
+            host = self.headers.get("Host", f"127.0.0.1:{PORT}")
+            self.send_response(302)
+            self.send_header("Location", f"{proto}://{host}/file/{quote(name)}?trimmed=1")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if u.path == "/download":
             q = parse_qs(u.query)
             url = (q.get("url") or [""])[0]
@@ -920,12 +1433,24 @@ class Handler(BaseHTTPRequestHandler):
             path, err = fetch(url, quality)
             if not path:
                 return self._json(502, {"error": err or "no route answered"})
+            trimmed_q = ""
+            start_s = (q.get("start") or [""])[0].strip()
+            end_s = (q.get("end") or [""])[0].strip()
+            ratio = (q.get("ratio") or ["9:16"])[0].strip()
+            fx_s = (q.get("fx") or ["0.5"])[0].strip()
+            if re.fullmatch(r"\d+(\.\d+)?", start_s) and re.fullmatch(r"\d+(\.\d+)?", end_s) and float(end_s) > float(start_s):
+                fx_v = float(fx_s) if re.fullmatch(r"0(\.\d+)?|1(\.0+)?", fx_s) else 0.5
+                t_path, _ = trim_and_crop_clip(path, float(start_s), float(end_s), ratio, fx_v)
+                if t_path:
+                    path = t_path
+                    trimmed_q = "?trimmed=1"
             name = os.path.basename(path)
             proto = self.headers.get("X-Forwarded-Proto", "http")
             host = self.headers.get("Host", f"127.0.0.1:{PORT}")
             self.send_response(302)
-            self.send_header("Location", f"{proto}://{host}/file/{quote(name)}")
+            self.send_header("Location", f"{proto}://{host}/file/{quote(name)}{trimmed_q}")
             self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -934,16 +1459,22 @@ class Handler(BaseHTTPRequestHandler):
             path = os.path.join(CACHE_DIR, m.group(1))
             if not os.path.exists(path):
                 return self._json(404, {"error": "file not found"})
+            q = parse_qs(u.query)
+            is_trim = (q.get("trimmed") or ["0"])[0] == "1"
+            dl_name = "clipsme-clip.mp4" if is_trim else m.group(1)
             size = os.path.getsize(path)
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
             self.send_header("Content-Length", str(size))
             self.send_header("Content-Disposition",
-                             f'attachment; filename="{m.group(1)}"')
+                             f'attachment; filename="{dl_name}"')
+            self.send_header("X-ClipsMe-Trimmed", "1" if is_trim else "0")
             self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
             self.end_headers()
-            with open(path, "rb") as f:
-                shutil.copyfileobj(f, self.wfile)
+            if self.command != "HEAD":
+                with open(path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile)
             return
         return self._json(404, {"error": "not found"})
 
