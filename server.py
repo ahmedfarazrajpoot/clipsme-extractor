@@ -1087,10 +1087,11 @@ def method1_analyze(url="", file_name="", min_len=15.0, max_len=45.0, count=10, 
         sp = (rms_data or {}).get("speech") or []
         rm = (rms_data or {}).get("rms") or []
         scored = []
+        min_clip_dur = max(2.0, min(5.0, min_len * 0.8))
         for i in range(n_win):
             s = i * seg_w
             e = min(dur, s + min(max_len, max(min_len, seg_w)))
-            if e - s < 5:
+            if e - s < min_clip_dur:
                 continue
             txt = " ".join(x["text"] for x in segments if s - 1 <= x["t"] < e)
             h_sc = method1_score_segment(txt)
@@ -1110,7 +1111,7 @@ def method1_analyze(url="", file_name="", min_len=15.0, max_len=45.0, count=10, 
                 for idx_e in range(max(1, int((e - 2.0) / 0.25)), min(len(sp) - 1, int((e + 2.0) / 0.25))):
                     if sp[idx_e - 1] and not sp[idx_e]:
                         cand_e = round(idx_e * 0.25, 2)
-                        if cand_e - s >= 5:
+                        if cand_e - s >= min_clip_dur:
                             e = cand_e
                         break
             total_sc = int(min(99, max(45, round(46 + h_sc + r_sc))))
