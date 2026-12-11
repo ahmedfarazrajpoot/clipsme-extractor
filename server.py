@@ -38,6 +38,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -629,6 +630,20 @@ def reset_warp_proxy():
     return ensure_warp_proxy()
 
 
+def _run_download(cmd, url, cookies_path=""):
+    # yt-dlp writes its cookie jar back on exit. Render Secret Files can be
+    # read-only, and concurrent downloads must not rewrite each other's jar.
+    with tempfile.TemporaryDirectory() as work:
+        if cookies_path:
+            jar = os.path.join(work, "cookies.txt")
+            shutil.copyfile(cookies_path, jar)
+            # The public download endpoint must not expose restricted videos
+            # accessible only to the configured account.
+            cmd = cmd + ["--cookies", jar, "--match-filters", "availability=public",
+                         "--match-filters", "availability=unlisted"]
+        return subprocess.run(cmd + ["--", url], capture_output=True, text=True, timeout=600)
+
+
 def fetch(url, quality):
     """Download+merge url to cache, return (filename, error)."""
     global LAST_DOWNLOAD_STATUS, LAST_IT_REASON
@@ -657,28 +672,14 @@ def fetch(url, quality):
         warp_socks = ""
         if is_yt:
             yt_id = _extract_yt_id(url)
-            it_ok, it_reason = _try_innertube_2amb(yt_id, quality, out, cookies_path=cookies_path, proxy_url=proxy_url)
+            it_ok, it_reason = _try_innertube_2amb(yt_id, quality, out, proxy_url=proxy_url)
             LAST_IT_REASON = it_reason
             if it_ok:
                 prune_cache()
                 LAST_DOWNLOAD_STATUS = "OK"
                 return out, None
-            if not proxy_url and ensure_warp_proxy():
-                warp_http = f"http://127.0.0.1:{WARP_HTTP_PORT}"
-                warp_socks = f"socks5h://127.0.0.1:{WARP_SOCKS_PORT}"
-                it_ok2, it_reason2 = _try_innertube_2amb(yt_id, quality, out, cookies_path="", proxy_url=warp_http)
-                if not it_ok2 and it_reason2 and "timed out" in it_reason2.lower():
-                    if reset_warp_proxy():
-                        it_ok2, it_reason2 = _try_innertube_2amb(yt_id, quality, out, cookies_path="", proxy_url=warp_http)
-                if it_reason2:
-                    LAST_IT_REASON = "warp:" + it_reason2
-                if it_ok2:
-                    prune_cache()
-                    LAST_DOWNLOAD_STATUS = "OK"
-                    return out, None
             ensure_pot_server()
         has_node = bool(shutil.which("node"))
-        # Keep fallback bounded (<30s on bot-check) so browser fetch never hangs past HTTP timeout.
         client_attempts = []
         if is_yt:
             if cookies_path:
@@ -693,14 +694,30 @@ def fetch(url, quality):
                     ("youtube:player_client=web_safari,mweb", False),
                 ])
         else:
-            client_attempts = [(None, bool(cookies_path))]
+            client_attempts = [(None, False)]
         last_err = "extractor failed"
+        bot_check = False
         for ext_args, use_cookies in client_attempts:
+            # Try configured credentials on the configured connection first.
+            # Auto-WARP is an anonymous fallback only, never a reason to
+            # silently discard the configured jar on authenticated attempts.
+            if is_yt and not use_cookies and not proxy_url and not warp_socks and ensure_warp_proxy():
+                warp_http = f"http://127.0.0.1:{WARP_HTTP_PORT}"
+                warp_socks = f"socks5h://127.0.0.1:{WARP_SOCKS_PORT}"
+                it_ok2, it_reason2 = _try_innertube_2amb(yt_id, quality, out, cookies_path="", proxy_url=warp_http)
+                if not it_ok2 and it_reason2 and "timed out" in it_reason2.lower():
+                    if reset_warp_proxy():
+                        it_ok2, it_reason2 = _try_innertube_2amb(yt_id, quality, out, cookies_path="", proxy_url=warp_http)
+                if it_reason2:
+                    LAST_IT_REASON = "warp:" + it_reason2
+                if it_ok2:
+                    prune_cache()
+                    LAST_DOWNLOAD_STATUS = "OK"
+                    return out, None
             cmd = [
                 "yt-dlp", "-4", "--no-playlist", "--no-warnings",
                 "--socket-timeout", "10",
                 "--retries", "2",
-                "--no-check-certificates",
                 "-f", fmt, "--merge-output-format", "mp4",
                 "-o", os.path.join(CACHE_DIR, f"{key}.%(ext)s"),
             ]
@@ -710,14 +727,14 @@ def fetch(url, quality):
                 cmd += ["--user-agent", BROWSER_UA]
             if ext_args:
                 cmd += ["--extractor-args", ext_args]
-            if use_cookies and cookies_path and not (not proxy_url and warp_socks):
-                cmd += ["--cookies", cookies_path]
             effective_proxy = proxy_url or warp_socks
             if effective_proxy:
                 cmd += ["--proxy", effective_proxy]
-            cmd += ["--", url]
             try:
-                run = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+                run = _run_download(cmd, url, cookies_path if use_cookies else "")
+            except OSError:
+                last_err = "Could not start the extractor or read its configuration"
+                continue
             except subprocess.TimeoutExpired:
                 LAST_DOWNLOAD_STATUS = "Error"
                 return None, "extractor timed out (10 min)"
@@ -726,8 +743,8 @@ def fetch(url, quality):
                 LAST_DOWNLOAD_STATUS = "OK"
                 return out, None
             err = (run.stderr or "").strip().splitlines()
-            if any("Sign in to confirm" in line for line in err):
-                last_err = "YouTube bot-check for this video — needs cookies or a residential proxy (see README)"
+            if is_yt and any(re.search(r"sign in to confirm.*bot", line, re.I) for line in err):
+                bot_check = True
                 continue
             last_err = (err[-1] if err else "extractor failed")[:200]
             if not is_yt:
@@ -736,7 +753,9 @@ def fetch(url, quality):
             prune_cache()
             LAST_DOWNLOAD_STATUS = "OK"
             return out, None
-        LAST_DOWNLOAD_STATUS = "Bot-check" if "bot-check" in last_err.lower() else "Error"
+        if bot_check:
+            last_err = "YouTube bot-check"
+        LAST_DOWNLOAD_STATUS = "Bot-check" if bot_check else "Error"
         return None, last_err
 
 
@@ -776,7 +795,7 @@ def _even(n):
     return v - (v % 2)
 
 
-def _crop_filter_no_upscale(vw, vh, ratio="9:16", fx=0.5):
+def _clip_filter(vw, vh, ratio="9:16", fx=0.5):
     vw = max(2, int(vw or 1920))
     vh = max(2, int(vh or 1080))
     try:
@@ -787,16 +806,14 @@ def _crop_filter_no_upscale(vw, vh, ratio="9:16", fx=0.5):
         side = _even(min(vw, vh))
         x = max(0, min(vw - side, int(round(fx * vw - side / 2))))
         y = max(0, (vh - side) // 2)
-        out_side = _even(min(side, 1080))
+        out_side = 1080
         vf = f"crop={side}:{side}:{x}:{y}"
         if out_side != side:
             vf += f",scale={out_side}:{out_side}"
         return vf + ",setsar=1"
     if ratio == "16:9":
-        sc = min(1.0, 1920.0 / vw, 1080.0 / vh)
-        ow, oh = _even(vw * sc), _even(vh * sc)
-        return (f"scale={ow}:{oh},setsar=1") if (ow != vw or oh != vh) else "setsar=1"
-    # Default 9:16 without upscaling beyond source resolution
+        return ("scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1")
     if vw / vh > 9.0 / 16.0:
         ch = vh - (vh % 2)
         cw = _even(ch * 9.0 / 16.0)
@@ -812,11 +829,7 @@ def _crop_filter_no_upscale(vw, vh, ratio="9:16", fx=0.5):
     cw, ch = max(2, min(vw, cw)), max(2, min(vh, ch))
     x = max(0, min(vw - cw, int(round(fx * vw - cw / 2))))
     y = max(0, (vh - ch) // 2)
-    sc = min(1.0, 1080.0 / cw, 1920.0 / ch)
-    ow, oh = _even(cw * sc), _even(ch * sc)
-    vf = f"crop={cw}:{ch}:{x}:{y}"
-    if ow != cw or oh != ch:
-        vf += f",scale={ow}:{oh}"
+    vf = f"crop={cw}:{ch}:{x}:{y},scale=1080:1920:flags=lanczos"
     return vf + ",setsar=1"
 
 
@@ -826,7 +839,7 @@ def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5):
     if not ffmpeg or not os.path.isfile(src_path):
         return None, "ffmpeg unavailable"
     dur = max(1.0, float(end) - float(start))
-    ckey = hashlib.sha256(f"{src_path}|{start:.2f}|{end:.2f}|{ratio}|{fx:.3f}".encode()).hexdigest()[:16]
+    ckey = hashlib.sha256(f"fullhd-v1|{src_path}|{start:.2f}|{end:.2f}|{ratio}|{fx:.3f}".encode()).hexdigest()[:16]
     out_path = os.path.join(CACHE_DIR, f"{ckey}.mp4")
     if os.path.exists(out_path) and os.path.getsize(out_path) > 30_000:
         return out_path, None
@@ -837,7 +850,7 @@ def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5):
         if os.path.exists(out_path) and os.path.getsize(out_path) > 30_000:
             return out_path, None
         vw, vh = _probe_video_size(src_path)
-        vf = _crop_filter_no_upscale(vw, vh, ratio or "9:16", fx)
+        vf = _clip_filter(vw, vh, ratio or "9:16", fx)
         pre_seek = max(0.0, float(start) - 1.5)
         fine_seek = max(0.0, float(start) - pre_seek)
         tmp = out_path + ".trim.tmp.mp4"
@@ -846,7 +859,7 @@ def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5):
             "-ss", f"{pre_seek:.3f}", "-i", src_path,
             "-ss", f"{fine_seek:.3f}", "-t", f"{dur:.3f}",
             "-vf", vf,
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart",
             tmp,
@@ -902,6 +915,28 @@ def _analyze_audio_rms(src_path):
     rms_norm = [round(min(1.0, v / norm), 3) for v in rms_list]
     speech = [v > thr for v in rms_list]
     return {"rms": rms_norm, "speech": speech, "step": 0.25, "duration": round(len(rms_list) * 0.25, 2)}
+
+
+def _replay_info(yt_id):
+    """Fetch the public replay curve without downloading the media."""
+    cmd = ["yt-dlp", "--ignore-config", "--no-warnings", "--no-playlist",
+           "--skip-download", "--ignore-no-formats-error", "--dump-single-json"]
+    if shutil.which("node"):
+        cmd.extend(["--js-runtimes", "node"])
+    try:
+        res = subprocess.run(cmd + ["--", "https://www.youtube.com/watch?v=" + yt_id],
+                             capture_output=True, timeout=18, check=True)
+        data = json.loads(res.stdout)
+        if data.get("duration") and data.get("heatmap"):
+            result = {k: data.get(k) for k in ("id", "duration", "title", "uploader",
+                                               "view_count", "thumbnail", "heatmap")}
+            result["lengthSeconds"] = data["duration"]
+            result["sourceHeight"] = max((f.get("height") or 0 for f in data.get("formats") or []
+                                          if f.get("vcodec") != "none"), default=0)
+            return result
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def _fetch_yt_info_and_captions(yt_id, lang="en"):
@@ -1027,7 +1062,7 @@ def _opencv_face_focus(src_path, t_sec):
     return None
 
 
-def _llm_pick_highlights(segments, count=10, min_len=15, max_len=45):
+def _llm_pick_highlights(segments, count=10, min_len=60, max_len=72):
     """Optional Gemini / OpenAI / Groq LLM highlight selector when API key is configured."""
     if not segments:
         return []
@@ -1070,7 +1105,7 @@ def _llm_pick_highlights(segments, count=10, min_len=15, max_len=45):
     return []
 
 
-def method1_analyze(url="", file_name="", min_len=15.0, max_len=45.0, count=10, lang="en"):
+def method1_analyze(url="", file_name="", min_len=60.0, max_len=72.0, count=10, lang="en"):
     """Full ShortsFlow Method 1 pipeline: transcript + RMS silence snap + heuristic/LLM + face focus."""
     src_path = ""
     info = {}
@@ -1085,7 +1120,7 @@ def method1_analyze(url="", file_name="", min_len=15.0, max_len=45.0, count=10, 
         if yt_id:
             info, segments = _fetch_yt_info_and_captions(yt_id, lang)
         # Reuse cached video if already downloaded; only trigger download when no duration/info was resolved.
-        for q_try in ("720", "360"):
+        for q_try in ("1080", "720", "360"):
             ck = os.path.join(CACHE_DIR, f"{video_key(url + '|' + q_try)}.mp4")
             if os.path.isfile(ck) and os.path.getsize(ck) > 100_000:
                 src_path = ck
@@ -1100,12 +1135,17 @@ def method1_analyze(url="", file_name="", min_len=15.0, max_len=45.0, count=10, 
     dur = float((info or {}).get("duration") or (rms_data or {}).get("duration") or (segments[-1]["end"] if segments else 0))
     if dur < 5:
         return None, "could not measure video duration"
+    min_len = max(60.0, min_len)
+    max_len = max(min_len, max_len)
+    if dur < 60:
+        return None, "Choose a video at least one minute long"
+    min_len = min(min_len, dur)
     llm_picks = _llm_pick_highlights(segments, count=count, min_len=min_len, max_len=max_len) if segments else []
     clips = []
     if llm_picks:
         for idx, p in enumerate(llm_picks[:count]):
             s, e = max(0.0, float(p["start"])), min(dur, float(p["end"]))
-            if e - s >= 5:
+            if min_len <= e - s <= max_len and not any(s < c["end"] and e > c["start"] for c in clips):
                 clips.append({"n": idx + 1, "start": round(s, 2), "end": round(e, 2), "score": min(99, max(50, int(p.get("score", 80)))), "hook": str(p.get("hook") or "")[:90], "sourceMethod": "llm+transcript"})
     if not clips:
         n_win = max(count, min(40, int(round(dur / max(10.0, (min_len + max_len) / 2.0)))))
@@ -1113,7 +1153,7 @@ def method1_analyze(url="", file_name="", min_len=15.0, max_len=45.0, count=10, 
         sp = (rms_data or {}).get("speech") or []
         rm = (rms_data or {}).get("rms") or []
         scored = []
-        min_clip_dur = max(2.0, min(5.0, min_len * 0.8))
+        min_clip_dur = min_len
         for i in range(n_win):
             s = i * seg_w
             e = min(dur, s + min(max_len, max(min_len, seg_w)))
@@ -1140,17 +1180,20 @@ def method1_analyze(url="", file_name="", min_len=15.0, max_len=45.0, count=10, 
                         if cand_e - s >= min_clip_dur:
                             e = cand_e
                         break
+            if e - s < min_clip_dur or e > dur:
+                continue
+            if not txt.strip() and not r_sc:
+                continue
             total_sc = int(min(99, max(45, round(46 + h_sc + r_sc))))
             scored.append({"start": round(s, 2), "end": round(e, 2), "score": total_sc, "hook": txt[:72], "sourceMethod": "heuristic+rms+snap"})
         scored.sort(key=lambda x: x["score"], reverse=True)
         picked = []
         for c in scored:
-            if any(min(c["end"], p["end"]) - max(c["start"], p["start"]) > 0.3 * min(c["end"] - c["start"], p["end"] - p["start"]) for p in picked):
+            if any(c["start"] < p["end"] and c["end"] > p["start"] for p in picked):
                 continue
             picked.append(c)
             if len(picked) >= count:
                 break
-        picked.sort(key=lambda x: x["start"])
         for idx, c in enumerate(picked):
             c["n"] = idx + 1
             clips.append(c)
@@ -1215,8 +1258,8 @@ class Handler(BaseHTTPRequestHandler):
             res, err = method1_analyze(
                 url=str(data.get("url") or "").strip(),
                 file_name=str(data.get("file") or "").strip(),
-                min_len=float(data.get("min_len") or 15),
-                max_len=float(data.get("max_len") or 45),
+                min_len=float(data.get("min_len") or 60),
+                max_len=float(data.get("max_len") or 72),
                 count=min(24, max(1, int(data.get("count") or 10))),
                 lang=re.sub(r"[^a-zA-Z0-9_-]", "", str(data.get("lang") or "en")) or "en",
             )
@@ -1382,6 +1425,9 @@ class Handler(BaseHTTPRequestHandler):
                 "hasNode": bool(shutil.which("node")),
                 "hasFfmpeg": bool(shutil.which("ffmpeg")),
                 "ffmpegClip": bool(shutil.which("ffmpeg")),
+                "revision": os.environ.get("RENDER_GIT_COMMIT", "")[:12],
+                "clipResolution": "1080p",
+                "minHighlightSeconds": 60,
                 "whisper": _has_mod("faster_whisper") or _has_mod("whisper"),
                 "opencv": _has_mod("cv2"),
                 "llm": _llm_configured(),
@@ -1401,7 +1447,13 @@ class Handler(BaseHTTPRequestHandler):
             yt_id = _extract_yt_id(url)
             if not yt_id:
                 return self._json(400, {"error": "valid YouTube url required"})
-            info, _ = _fetch_yt_info_and_captions(yt_id)
+            if q.get("highlights") == ["1"]:
+                replay = _replay_info(yt_id)
+                if replay:
+                    return self._json(200, replay)
+            info, lines = _fetch_yt_info_and_captions(yt_id)
+            if info and q.get("highlights") == ["1"]:
+                info["lines"] = lines
             return self._json(200, info) if info else self._json(502, {"error": "could not fetch video info"})
         if u.path == "/captions":
             q = parse_qs(u.query)
@@ -1417,8 +1469,8 @@ class Handler(BaseHTTPRequestHandler):
             res, err = method1_analyze(
                 url=(q.get("url") or [""])[0].strip(),
                 file_name=(q.get("file") or [""])[0].strip(),
-                min_len=float((q.get("min_len") or ["15"])[0]),
-                max_len=float((q.get("max_len") or ["45"])[0]),
+                min_len=float((q.get("min_len") or ["60"])[0]),
+                max_len=float((q.get("max_len") or ["72"])[0]),
                 count=min(24, max(1, int((q.get("count") or ["10"])[0]))),
                 lang=re.sub(r"[^a-zA-Z0-9_-]", "", (q.get("lang") or ["en"])[0]) or "en",
             )
@@ -1452,13 +1504,15 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/download":
             q = parse_qs(u.query)
             url = (q.get("url") or [""])[0]
-            quality = (q.get("quality") or ["720"])[0]
+            quality = (q.get("quality") or ["1080"])[0]
             if not re.fullmatch(r"\d{3,4}", quality):
-                quality = "720"
+                quality = "1080"
             if not url:
                 return self._json(400, {"error": "missing url"})
             path, err = fetch(url, quality)
             if not path:
+                if err == "YouTube bot-check":
+                    return self._json(502, {"code": "youtube_bot_check", "error": err})
                 return self._json(502, {"error": err or "no route answered"})
             trimmed_q = ""
             start_s = (q.get("start") or [""])[0].strip()
@@ -1467,10 +1521,11 @@ class Handler(BaseHTTPRequestHandler):
             fx_s = (q.get("fx") or ["0.5"])[0].strip()
             if re.fullmatch(r"\d+(\.\d+)?", start_s) and re.fullmatch(r"\d+(\.\d+)?", end_s) and float(end_s) > float(start_s):
                 fx_v = float(fx_s) if re.fullmatch(r"0(\.\d+)?|1(\.0+)?", fx_s) else 0.5
-                t_path, _ = trim_and_crop_clip(path, float(start_s), float(end_s), ratio, fx_v)
-                if t_path:
-                    path = t_path
-                    trimmed_q = "?trimmed=1"
+                t_path, err = trim_and_crop_clip(path, float(start_s), float(end_s), ratio, fx_v)
+                if not t_path:
+                    return self._json(502, {"error": err or "Full HD clip encoding failed"})
+                path = t_path
+                trimmed_q = "?trimmed=1"
             name = os.path.basename(path)
             proto = self.headers.get("X-Forwarded-Proto", "http")
             host = self.headers.get("Host", f"127.0.0.1:{PORT}")
