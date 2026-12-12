@@ -766,11 +766,41 @@ def _has_mod(name):
         return False
 
 
+RUNTIME_AI_KEYS_FILE = os.path.join(CACHE_DIR, "ai_keys.json")
+
+
+def _load_runtime_ai_keys():
+    if not os.path.isfile(RUNTIME_AI_KEYS_FILE):
+        return {}
+    try:
+        with open(RUNTIME_AI_KEYS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def active_ai_key(name):
+    v = os.environ.get(name, "").strip()
+    if v:
+        return v
+    return str(_load_runtime_ai_keys().get(name) or "").strip()
+
+
 def _llm_configured():
     return bool(
-        os.environ.get("GEMINI_API_KEY", "").strip()
-        or os.environ.get("OPENAI_API_KEY", "").strip()
-        or os.environ.get("GROQ_API_KEY", "").strip()
+        active_ai_key("GEMINI_API_KEY")
+        or active_ai_key("OPENAI_API_KEY")
+        or active_ai_key("GROQ_API_KEY")
+    )
+
+
+def _whisper_configured():
+    return bool(
+        _has_mod("faster_whisper")
+        or _has_mod("whisper")
+        or active_ai_key("GROQ_API_KEY")
+        or active_ai_key("OPENAI_API_KEY")
     )
 
 
@@ -1033,6 +1063,34 @@ def _transcribe_with_whisper_if_available(src_path):
             return [{"t": round(float(s["start"]), 2), "end": round(float(s["end"]), 2), "text": s["text"].strip()} for s in (res.get("segments") or []) if s.get("text", "").strip()], "whisper"
         except Exception:
             pass
+    grq = active_ai_key("GROQ_API_KEY")
+    oai = active_ai_key("OPENAI_API_KEY")
+    ffmpeg = shutil.which("ffmpeg")
+    if (grq or oai) and ffmpeg and os.path.isfile(src_path):
+        try:
+            with tempfile.TemporaryDirectory() as tmpd:
+                mp3 = os.path.join(tmpd, "audio.mp3")
+                subprocess.run([ffmpeg, "-y", "-v", "error", "-t", "1800", "-i", src_path, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", mp3], capture_output=True, timeout=60)
+                if os.path.isfile(mp3) and os.path.getsize(mp3) < 24 * 1024 * 1024:
+                    audio_bytes = open(mp3, "rb").read()
+                    key = grq or oai
+                    api = "https://api.groq.com/openai/v1/audio/transcriptions" if grq else "https://api.openai.com/v1/audio/transcriptions"
+                    mdl = "whisper-large-v3-turbo" if grq else "whisper-1"
+                    bnd = "----ClipsMeWhisper" + hashlib.md5(audio_bytes[:64]).hexdigest()[:12]
+                    parts = [
+                        f"--{bnd}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{mdl}\r\n".encode(),
+                        f"--{bnd}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n".encode(),
+                        f"--{bnd}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\n".encode(),
+                        audio_bytes,
+                        f"\r\n--{bnd}--\r\n".encode(),
+                    ]
+                    req = Request(api, data=b"".join(parts), headers={"Authorization": f"Bearer {key}", "Content-Type": f"multipart/form-data; boundary={bnd}"})
+                    res = json.loads(urlopen(req, timeout=60).read().decode("utf-8", "ignore"))
+                    segs = [{"t": round(float(s["start"]), 2), "end": round(float(s["end"]), 2), "text": str(s["text"]).strip()} for s in (res.get("segments") or []) if str(s.get("text") or "").strip()]
+                    if segs:
+                        return segs, "groq-whisper" if grq else "openai-whisper"
+        except Exception:
+            pass
     return [], "none"
 
 
@@ -1072,9 +1130,9 @@ def _llm_pick_highlights(segments, count=10, min_len=60, max_len=72):
         "Return ONLY valid JSON list: [{\"start\": <sec>, \"end\": <sec>, \"hook\": \"<short title>\", \"score\": <50-99>}].\n"
         + listing
     )
-    gem = os.environ.get("GEMINI_API_KEY", "").strip()
-    oai = os.environ.get("OPENAI_API_KEY", "").strip()
-    grq = os.environ.get("GROQ_API_KEY", "").strip()
+    gem = active_ai_key("GEMINI_API_KEY")
+    oai = active_ai_key("OPENAI_API_KEY")
+    grq = active_ai_key("GROQ_API_KEY")
     try:
         raw_txt = ""
         if gem:
@@ -1276,6 +1334,47 @@ class Handler(BaseHTTPRequestHandler):
                 wf.write(raw)
             prune_cache()
             return self._json(200, {"ok": True, "file": f"{key}.mp4", "bytes": len(raw)})
+        if u.path == "/ai-keys":
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0 or length > 8192:
+                return self._json(400, {"error": "invalid payload size"})
+            try:
+                data = json.loads(self.rfile.read(length).decode("utf-8", "ignore"))
+            except Exception:
+                return self._json(400, {"error": "invalid JSON body"})
+            if data.get("clear"):
+                if os.path.exists(RUNTIME_AI_KEYS_FILE):
+                    try:
+                        os.remove(RUNTIME_AI_KEYS_FILE)
+                    except OSError:
+                        pass
+            else:
+                cur = _load_runtime_ai_keys()
+                for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY"):
+                    if k in data:
+                        val = str(data.get(k) or "").strip()
+                        if val:
+                            cur[k] = val
+                        else:
+                            cur.pop(k, None)
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                with open(RUNTIME_AI_KEYS_FILE, "w", encoding="utf-8") as af:
+                    json.dump(cur, af)
+                try:
+                    os.chmod(RUNTIME_AI_KEYS_FILE, 0o600)
+                except OSError:
+                    pass
+            return self._json(200, {
+                "ok": True,
+                "whisper": _whisper_configured(),
+                "opencv": _has_mod("cv2"),
+                "llm": _llm_configured(),
+                "aiKeys": {
+                    "gemini": bool(active_ai_key("GEMINI_API_KEY")),
+                    "groq": bool(active_ai_key("GROQ_API_KEY")),
+                    "openai": bool(active_ai_key("OPENAI_API_KEY")),
+                },
+            })
         if u.path == "/proxy":
             length = int(self.headers.get("Content-Length") or "0")
             if length <= 0 or length > 8192:
@@ -1356,6 +1455,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         u = urlparse(self.path)
+        if u.path == "/ai-keys":
+            try:
+                if os.path.exists(RUNTIME_AI_KEYS_FILE):
+                    os.remove(RUNTIME_AI_KEYS_FILE)
+            except OSError:
+                pass
+            return self._json(200, {
+                "ok": True,
+                "whisper": _whisper_configured(),
+                "opencv": _has_mod("cv2"),
+                "llm": _llm_configured(),
+                "aiKeys": {
+                    "gemini": bool(active_ai_key("GEMINI_API_KEY")),
+                    "groq": bool(active_ai_key("GROQ_API_KEY")),
+                    "openai": bool(active_ai_key("OPENAI_API_KEY")),
+                },
+            })
         if u.path == "/proxy":
             try:
                 if os.path.exists(RUNTIME_PROXY_FILE):
@@ -1428,9 +1544,14 @@ class Handler(BaseHTTPRequestHandler):
                 "revision": os.environ.get("RENDER_GIT_COMMIT", "")[:12],
                 "clipResolution": "1080p",
                 "minHighlightSeconds": 60,
-                "whisper": _has_mod("faster_whisper") or _has_mod("whisper"),
+                "whisper": _whisper_configured(),
                 "opencv": _has_mod("cv2"),
                 "llm": _llm_configured(),
+                "aiKeys": {
+                    "gemini": bool(active_ai_key("GEMINI_API_KEY")),
+                    "groq": bool(active_ai_key("GROQ_API_KEY")),
+                    "openai": bool(active_ai_key("OPENAI_API_KEY")),
+                },
                 "hasPotScript": os.path.isfile(POT_SCRIPT),
                 "potErr": POT_LAST_ERR,
                 "warpReady": warp_alive(),
