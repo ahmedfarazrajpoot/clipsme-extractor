@@ -1020,6 +1020,8 @@ def _replay_info(yt_id):
         if data.get("duration") and data.get("heatmap"):
             result = {k: data.get(k) for k in ("id", "duration", "title", "uploader",
                                                "view_count", "thumbnail", "heatmap")}
+            result["language"] = data.get("language") or next(
+                (key[:-5] for key in (data.get("automatic_captions") or {}) if key.endswith("-orig")), "")
             result["lengthSeconds"] = data["duration"]
             result["sourceHeight"] = max((f.get("height") or 0 for f in data.get("formats") or []
                                           if f.get("vcodec") != "none"), default=0)
@@ -1072,6 +1074,8 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
             lines = []
             tracks = ((data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or []
             pick = next((t for t in tracks if (t.get("languageCode") or "").startswith(lang)), tracks[0] if tracks else None)
+            if pick:
+                info["language"] = pick.get("languageCode") or ""
             if pick and pick.get("baseUrl"):
                 try:
                     xml_raw = opener.open(Request(pick["baseUrl"], headers={"User-Agent": cl["userAgent"]}), timeout=8).read(2_000_000).decode("utf-8", "ignore")

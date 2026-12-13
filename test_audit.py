@@ -55,6 +55,10 @@ class Audit(unittest.TestCase):
             self.assertEqual(self.call("/health","HEAD")[1],{})
 
     def test_074(self):
+        replay=dict(duration=300,heatmap=[1],language="hi" if PASS==1 else "",
+                    automatic_captions={"hi-orig":{}})
+        with patch.object(server.subprocess,"run",return_value=MagicMock(stdout=json.dumps(replay))),patch.object(server,"active_proxy_url",return_value=""):
+            self.assertEqual(server._replay_info("abcdefghijk")["language"],"hi")
         info=dict(id="abcdefghijk",duration=320)
         lines=[dict(t=21,text="Hello world")]
         with patch.object(server,"_replay_info",return_value=None),patch.object(server,"_fetch_yt_info_and_captions",return_value=(info,lines)):
