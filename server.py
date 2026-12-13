@@ -27,6 +27,7 @@ videos or videos they have permission to reuse.
 """
 import array
 import hashlib
+import hmac
 import importlib.util
 import json
 import math
@@ -83,6 +84,8 @@ ALLOWED_HOSTS = {
 }
 LOCKS = {}
 LOCKS_GUARD = threading.Lock()
+RUNTIME_CFG_LOCK = threading.Lock()
+ALLOWED_ADMIN_HOSTS = {"ahmedfarazrajpoot.github.io", "clipsme.vercel.app", "127.0.0.1", "localhost"}
 
 
 def video_key(url):
@@ -105,9 +108,9 @@ def active_cookies_info():
         # Prefer explicit runtime upload if newer than Secret File mount
         if os.path.getmtime(RUNTIME_COOKIES_FILE) > os.path.getmtime(env_path):
             return RUNTIME_COOKIES_FILE, "runtime"
-        return env_path, f"env:{env_path}"
+        return env_path, "env-secret"
     if env_ok:
-        return env_path, f"env:{env_path}"
+        return env_path, "env-secret"
     if rt_ok:
         return RUNTIME_COOKIES_FILE, "runtime"
     return "", "none"
@@ -140,21 +143,46 @@ def active_proxy_url():
     return px
 
 
+def _get_lock(name):
+    with LOCKS_GUARD:
+        if len(LOCKS) > 512:
+            for k in [k for k, lk in LOCKS.items() if k != name and not lk.locked()][:256]:
+                LOCKS.pop(k, None)
+        return LOCKS.setdefault(name, threading.Lock())
+
+
 def prune_cache():
+    now = time.time()
     try:
-        files = [(os.path.join(CACHE_DIR, f), os.path.getmtime(os.path.join(CACHE_DIR, f)))
-                 for f in os.listdir(CACHE_DIR) if f.endswith((".mp4", ".webm", ".mkv", ".part"))]
+        entries = os.listdir(CACHE_DIR)
     except FileNotFoundError:
         return
-    total = sum(os.path.getsize(p) for p, _ in files)
+    files = []
+    for f in entries:
+        p = os.path.join(CACHE_DIR, f)
+        try:
+            if not os.path.isfile(p):
+                continue
+            st = os.stat(p)
+        except OSError:
+            continue
+        if f.endswith((".tmp", ".part")) and now - st.st_mtime > 1800:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+            continue
+        if f.endswith((".mp4", ".webm", ".mkv", ".part")):
+            files.append((p, st.st_mtime, st.st_size))
+    total = sum(sz for _, _, sz in files)
     if total <= CACHE_MAX_MB * 1024 * 1024:
         return
-    for path, _ in sorted(files, key=lambda x: x[1]):
+    for path, _, sz in sorted(files, key=lambda x: x[1]):
         try:
             os.remove(path)
+            total -= sz
         except OSError:
             pass
-        total -= os.path.getsize(path) if os.path.exists(path) else 0
         if total <= CACHE_MAX_MB * 1024 * 1024:
             break
 
@@ -656,8 +684,7 @@ def fetch(url, quality):
         LAST_DOWNLOAD_STATUS = "OK"
         return out, None
     os.makedirs(CACHE_DIR, exist_ok=True)
-    with LOCKS_GUARD:
-        lock = LOCKS.setdefault(key, threading.Lock())
+    lock = _get_lock(key)
     with lock:
         if os.path.exists(out) and os.path.getsize(out) > 100_000:
             LAST_DOWNLOAD_STATUS = "OK"
@@ -874,8 +901,7 @@ def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5):
     if os.path.exists(out_path) and os.path.getsize(out_path) > 30_000:
         return out_path, None
     os.makedirs(CACHE_DIR, exist_ok=True)
-    with LOCKS_GUARD:
-        lock = LOCKS.setdefault("clip:" + ckey, threading.Lock())
+    lock = _get_lock("clip:" + ckey)
     with lock:
         if os.path.exists(out_path) and os.path.getsize(out_path) > 30_000:
             return out_path, None
@@ -953,6 +979,9 @@ def _replay_info(yt_id):
            "--skip-download", "--ignore-no-formats-error", "--dump-single-json"]
     if shutil.which("node"):
         cmd.extend(["--js-runtimes", "node"])
+    px = active_proxy_url()
+    if px:
+        cmd.extend(["--proxy", px])
     try:
         res = subprocess.run(cmd + ["--", "https://www.youtube.com/watch?v=" + yt_id],
                              capture_output=True, timeout=18, check=True)
@@ -1014,7 +1043,7 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
             pick = next((t for t in tracks if (t.get("languageCode") or "").startswith(lang)), tracks[0] if tracks else None)
             if pick and pick.get("baseUrl"):
                 try:
-                    xml_raw = opener.open(Request(pick["baseUrl"], headers={"User-Agent": cl["userAgent"]}), timeout=8).read().decode("utf-8", "ignore")
+                    xml_raw = opener.open(Request(pick["baseUrl"], headers={"User-Agent": cl["userAgent"]}), timeout=8).read(2_000_000).decode("utf-8", "ignore")
                     root = ET.fromstring(xml_raw)
                     for el in root.findall(".//text"):
                         txt = re.sub(r"\s+", " ", "".join(el.itertext())).strip()
@@ -1022,6 +1051,15 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
                             t0 = float(el.attrib.get("start") or 0)
                             d0 = float(el.attrib.get("dur") or 3.0)
                             lines.append({"t": round(t0, 2), "end": round(t0 + d0, 2), "text": txt})
+                    if not lines:
+                        for el in root.findall(".//p"):
+                            if "t" not in el.attrib:
+                                continue
+                            txt = re.sub(r"\s+", " ", "".join(el.itertext())).strip()
+                            if txt:
+                                t0 = float(el.attrib.get("t") or 0) / 1000.0
+                                d0 = float(el.attrib.get("d") or 3000) / 1000.0
+                                lines.append({"t": round(t0, 2), "end": round(t0 + d0, 2), "text": txt})
                 except Exception:
                     pass
             return info, lines
@@ -1045,21 +1083,37 @@ def method1_score_segment(text):
     return score
 
 
+_WHISPER_LOCK = threading.Lock()
+_WHISPER_CACHE = {}
+_CV2_CASCADE_LOCK = threading.Lock()
+_CV2_CASCADE = None
+
+
 def _transcribe_with_whisper_if_available(src_path):
     """Use faster-whisper / openai-whisper / Groq/OpenAI Whisper API when configured."""
     if _has_mod("faster_whisper"):
         try:
             from faster_whisper import WhisperModel
-            m = WhisperModel(os.environ.get("WHISPER_MODEL", "base"), device="cpu", compute_type="int8")
-            segs, _ = m.transcribe(src_path, word_timestamps=False)
-            return [{"t": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()} for s in segs if s.text.strip()], "faster-whisper"
+            mname = os.environ.get("WHISPER_MODEL", "base")
+            with _WHISPER_LOCK:
+                m = _WHISPER_CACHE.get(("fw", mname))
+                if m is None:
+                    m = WhisperModel(mname, device="cpu", compute_type="int8")
+                    _WHISPER_CACHE[("fw", mname)] = m
+                segs, _ = m.transcribe(src_path, word_timestamps=False)
+                return [{"t": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()} for s in segs if s.text.strip()], "faster-whisper"
         except Exception:
             pass
     if _has_mod("whisper"):
         try:
             import whisper
-            m = whisper.load_model(os.environ.get("WHISPER_MODEL", "base"))
-            res = m.transcribe(src_path)
+            mname = os.environ.get("WHISPER_MODEL", "base")
+            with _WHISPER_LOCK:
+                m = _WHISPER_CACHE.get(("ow", mname))
+                if m is None:
+                    m = whisper.load_model(mname)
+                    _WHISPER_CACHE[("ow", mname)] = m
+                res = m.transcribe(src_path)
             return [{"t": round(float(s["start"]), 2), "end": round(float(s["end"]), 2), "text": s["text"].strip()} for s in (res.get("segments") or []) if s.get("text", "").strip()], "whisper"
         except Exception:
             pass
@@ -1072,7 +1126,8 @@ def _transcribe_with_whisper_if_available(src_path):
                 mp3 = os.path.join(tmpd, "audio.mp3")
                 subprocess.run([ffmpeg, "-y", "-v", "error", "-t", "1800", "-i", src_path, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", mp3], capture_output=True, timeout=60)
                 if os.path.isfile(mp3) and os.path.getsize(mp3) < 24 * 1024 * 1024:
-                    audio_bytes = open(mp3, "rb").read()
+                    with open(mp3, "rb") as mf:
+                        audio_bytes = mf.read()
                     key = grq or oai
                     api = "https://api.groq.com/openai/v1/audio/transcriptions" if grq else "https://api.openai.com/v1/audio/transcriptions"
                     mdl = "whisper-large-v3-turbo" if grq else "whisper-1"
@@ -1085,7 +1140,7 @@ def _transcribe_with_whisper_if_available(src_path):
                         f"\r\n--{bnd}--\r\n".encode(),
                     ]
                     req = Request(api, data=b"".join(parts), headers={"Authorization": f"Bearer {key}", "Content-Type": f"multipart/form-data; boundary={bnd}"})
-                    res = json.loads(urlopen(req, timeout=60).read().decode("utf-8", "ignore"))
+                    res = json.loads(urlopen(req, timeout=60).read(5_000_000).decode("utf-8", "ignore"))
                     segs = [{"t": round(float(s["start"]), 2), "end": round(float(s["end"]), 2), "text": str(s["text"]).strip()} for s in (res.get("segments") or []) if str(s.get("text") or "").strip()]
                     if segs:
                         return segs, "groq-whisper" if grq else "openai-whisper"
@@ -1094,30 +1149,52 @@ def _transcribe_with_whisper_if_available(src_path):
     return [], "none"
 
 
-def _opencv_face_focus(src_path, t_sec):
-    """OpenCV Haar/YuNet face X focus (0..1) if cv2 is installed, else None."""
-    if not _has_mod("cv2"):
-        return None
+def _get_cv2_cascade():
+    global _CV2_CASCADE
+    with _CV2_CASCADE_LOCK:
+        if _CV2_CASCADE is None:
+            import cv2
+            _CV2_CASCADE = cv2.CascadeClassifier(os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml"))
+        return _CV2_CASCADE
+
+
+def _opencv_face_focus_batch(src_path, times):
+    """OpenCV Haar face X focus (0..1) across multiple timestamps using one VideoCapture."""
+    out = [None] * len(times)
+    if not times or not _has_mod("cv2"):
+        return out
+    cap = None
     try:
         import cv2
         cap = cv2.VideoCapture(src_path)
         if not cap.isOpened():
-            return None
-        cap.set(cv2.CAP_PROP_POS_MSEC, float(t_sec) * 1000.0)
-        ok, frame = cap.read()
-        cap.release()
-        if not ok or frame is None:
-            return None
-        h, w = frame.shape[:2]
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        cas = cv2.CascadeClassifier(os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml"))
-        boxes = cas.detectMultiScale(gray, 1.1, 5, minSize=(24, 24))
-        if len(boxes):
-            bx, _, bw, _ = max(boxes, key=lambda b: b[2] * b[3])
-            return round(min(0.92, max(0.08, (bx + bw / 2.0) / max(1, w))), 3)
+            return out
+        cas = _get_cv2_cascade()
+        for idx, t_sec in enumerate(times):
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(t_sec) * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            _, w = frame.shape[:2]
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            boxes = cas.detectMultiScale(gray, 1.1, 5, minSize=(24, 24))
+            if len(boxes):
+                bx, _, bw, _ = max(boxes, key=lambda b: b[2] * b[3])
+                out[idx] = round(min(0.92, max(0.08, (bx + bw / 2.0) / max(1, w))), 3)
     except Exception:
         pass
-    return None
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+    return out
+
+
+def _opencv_face_focus(src_path, t_sec):
+    """OpenCV Haar face X focus (0..1) if cv2 is installed, else None."""
+    return _opencv_face_focus_batch(src_path, [t_sec])[0]
 
 
 def _llm_pick_highlights(segments, count=10, min_len=60, max_len=72):
@@ -1255,9 +1332,9 @@ def method1_analyze(url="", file_name="", min_len=60.0, max_len=72.0, count=10, 
         for idx, c in enumerate(picked):
             c["n"] = idx + 1
             clips.append(c)
-    if src_path and _has_mod("cv2"):
-        for c in clips:
-            fx = _opencv_face_focus(src_path, (c["start"] + c["end"]) / 2.0)
+    if src_path and _has_mod("cv2") and clips:
+        fxs = _opencv_face_focus_batch(src_path, [(c["start"] + c["end"]) / 2.0 for c in clips])
+        for c, fx in zip(clips, fxs):
             if fx is not None:
                 c["focusX"] = fx
     return {
@@ -1277,15 +1354,121 @@ def method1_analyze(url="", file_name="", min_len=60.0, max_len=72.0, count=10, 
     }, None
 
 
+def _safe_content_length(headers, max_bytes):
+    raw = str(headers.get("Content-Length") or "0").strip()
+    if not raw.isdigit():
+        return None
+    val = int(raw)
+    if val <= 0 or val > max_bytes:
+        return None
+    return val
+
+
+def _safe_float(val, default, lo=None, hi=None):
+    try:
+        num = float(val)
+        if not math.isfinite(num):
+            return default
+    except (TypeError, ValueError):
+        return default
+    if lo is not None:
+        num = max(lo, num)
+    if hi is not None:
+        num = min(hi, num)
+    return num
+
+
+def _safe_int(val, default, lo=None, hi=None):
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return default
+    if lo is not None:
+        num = max(lo, num)
+    if hi is not None:
+        num = min(hi, num)
+    return num
+
+
+def _authorize_admin(headers):
+    """Gate mutating admin routes (/cookies, /proxy, /ai-keys) against unauthenticated third-party callers."""
+    owner_tok = os.environ.get("CLIPSME_OWNER_TOKEN", "").strip()
+    origin = str(headers.get("Origin") or "").strip()
+    if origin:
+        parsed_o = urlparse(origin)
+        if parsed_o.scheme not in ("http", "https") or (parsed_o.hostname or "").lower() not in ALLOWED_ADMIN_HOSTS:
+            return False, "forbidden origin"
+    if owner_tok:
+        sent = str(headers.get("X-ClipsMe-Owner-Token") or "").strip()
+        if not sent:
+            auth = str(headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                sent = auth[7:].strip()
+        if not sent or not hmac.compare_digest(sent, owner_tok):
+            return False, "owner token required"
+        return True, ""
+    if origin:
+        return True, ""
+    host_hdr = str(headers.get("Host") or "").split(":", 1)[0].strip().lower()
+    if host_hdr in ("127.0.0.1", "localhost", "[::1]"):
+        return True, ""
+    return False, "admin route requires allowed origin or CLIPSME_OWNER_TOKEN"
+
+
+def _looks_like_video_file(path):
+    """Verify uploaded payload has a real video/container signature or probes cleanly."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+    except OSError:
+        return False
+    if len(head) < 12:
+        return False
+    if head[4:8] == b"ftyp" or head[:4] in (b"\x1a\x45\xdf\xa3", b"RIFF", b"OggS", b"\x30\x26\xb2\x75"):
+        return True
+    if head[:3] == b"FLV" or (head[0] == 0x47 and len(head) >= 188):
+        return True
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            r = subprocess.run([ffmpeg, "-v", "error", "-i", path], capture_output=True, text=True, timeout=6)
+            if "Video:" in (r.stderr or "") or "Audio:" in (r.stderr or ""):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _safe_file_redirect(headers, name, trimmed_q=""):
+    proto = str(headers.get("X-Forwarded-Proto") or "http").strip().lower()
+    if proto not in ("http", "https"):
+        proto = "http"
+    host = str(headers.get("Host") or "").strip()
+    if host and re.fullmatch(r"[A-Za-z0-9.\-:\[\]]{1,255}", host):
+        return f"{proto}://{host}/file/{quote(name)}{trimmed_q}"
+    return f"/file/{quote(name)}{trimmed_q}"
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         sys.stderr.write("%s - %s\n" % (self.address_string(), a[0] % a[1:]))
+
+    def _cors_origin(self):
+        path = urlparse(self.path).path
+        if path in ("/cookies", "/proxy", "/ai-keys"):
+            origin = str(self.headers.get("Origin") or "").strip()
+            if origin:
+                po = urlparse(origin)
+                if po.scheme in ("http", "https") and (po.hostname or "").lower() in ALLOWED_ADMIN_HOSTS:
+                    return origin
+            return "https://ahmedfarazrajpoot.github.io"
+        return "*"
 
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", self._cors_origin())
         self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -1297,73 +1480,105 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", self._cors_origin())
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, X-Goog-Api-Key")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, X-Goog-Api-Key, X-ClipsMe-Owner-Token, Authorization")
         self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
         self.end_headers()
 
     def do_POST(self):
         u = urlparse(self.path)
         if u.path == "/analyze":
-            length = int(self.headers.get("Content-Length") or "0")
-            if length <= 0 or length > 16384:
+            length = _safe_content_length(self.headers, 16384)
+            if length is None:
                 return self._json(400, {"error": "invalid payload size"})
             try:
                 data = json.loads(self.rfile.read(length).decode("utf-8", "ignore"))
             except Exception:
                 return self._json(400, {"error": "invalid JSON"})
+            if not isinstance(data, dict):
+                return self._json(400, {"error": "invalid JSON body"})
+            url_in = str(data.get("url") or "").strip()
+            if url_in and (urlparse(url_in).hostname or "").lower() not in ALLOWED_HOSTS:
+                return self._json(400, {"error": "host not allowed"})
+            min_len = _safe_float(data.get("min_len"), 60.0, 60.0, 600.0)
+            max_len = _safe_float(data.get("max_len"), 72.0, min_len, 900.0)
             res, err = method1_analyze(
-                url=str(data.get("url") or "").strip(),
+                url=url_in,
                 file_name=str(data.get("file") or "").strip(),
-                min_len=float(data.get("min_len") or 60),
-                max_len=float(data.get("max_len") or 72),
-                count=min(24, max(1, int(data.get("count") or 10))),
+                min_len=min_len,
+                max_len=max_len,
+                count=_safe_int(data.get("count"), 10, 1, 24),
                 lang=re.sub(r"[^a-zA-Z0-9_-]", "", str(data.get("lang") or "en")) or "en",
             )
             return self._json(200, res) if res else self._json(502, {"error": err or "analyze failed"})
         if u.path == "/upload":
-            length = int(self.headers.get("Content-Length") or "0")
-            if length <= 0 or length > 52428800:
-                return self._json(400, {"error": "invalid upload size"})
-            raw = self.rfile.read(length)
-            key = hashlib.sha256(raw).hexdigest()[:16]
+            length = _safe_content_length(self.headers, 157286400)
+            if length is None:
+                return self._json(400, {"error": "invalid upload size (max 150MB)"})
             os.makedirs(CACHE_DIR, exist_ok=True)
-            out = os.path.join(CACHE_DIR, f"{key}.mp4")
-            with open(out, "wb") as wf:
-                wf.write(raw)
-            prune_cache()
-            return self._json(200, {"ok": True, "file": f"{key}.mp4", "bytes": len(raw)})
+            hasher = hashlib.sha256()
+            remaining = length
+            fd, tmp_path = tempfile.mkstemp(prefix="up_", suffix=".tmp", dir=CACHE_DIR)
+            try:
+                with os.fdopen(fd, "wb") as wf:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            return self._json(400, {"error": "incomplete upload stream"})
+                        hasher.update(chunk)
+                        wf.write(chunk)
+                        remaining -= len(chunk)
+                if not _looks_like_video_file(tmp_path):
+                    return self._json(400, {"error": "valid video file required"})
+                key = hasher.hexdigest()[:16]
+                out = os.path.join(CACHE_DIR, f"{key}.mp4")
+                os.replace(tmp_path, out)
+                prune_cache()
+                return self._json(200, {"ok": True, "file": f"{key}.mp4", "bytes": length})
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+        if u.path in ("/ai-keys", "/proxy", "/cookies"):
+            auth_ok, auth_err = _authorize_admin(self.headers)
+            if not auth_ok:
+                return self._json(403, {"error": auth_err})
         if u.path == "/ai-keys":
-            length = int(self.headers.get("Content-Length") or "0")
-            if length <= 0 or length > 8192:
+            length = _safe_content_length(self.headers, 8192)
+            if length is None:
                 return self._json(400, {"error": "invalid payload size"})
             try:
                 data = json.loads(self.rfile.read(length).decode("utf-8", "ignore"))
             except Exception:
                 return self._json(400, {"error": "invalid JSON body"})
-            if data.get("clear"):
-                if os.path.exists(RUNTIME_AI_KEYS_FILE):
+            if not isinstance(data, dict):
+                return self._json(400, {"error": "invalid JSON body"})
+            with RUNTIME_CFG_LOCK:
+                if data.get("clear"):
+                    if os.path.exists(RUNTIME_AI_KEYS_FILE):
+                        try:
+                            os.remove(RUNTIME_AI_KEYS_FILE)
+                        except OSError:
+                            pass
+                else:
+                    cur = _load_runtime_ai_keys()
+                    for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY"):
+                        if k in data:
+                            val = str(data.get(k) or "").strip()
+                            if val:
+                                cur[k] = val
+                            else:
+                                cur.pop(k, None)
+                    os.makedirs(CACHE_DIR, exist_ok=True)
+                    with open(RUNTIME_AI_KEYS_FILE, "w", encoding="utf-8") as af:
+                        json.dump(cur, af)
                     try:
-                        os.remove(RUNTIME_AI_KEYS_FILE)
+                        os.chmod(RUNTIME_AI_KEYS_FILE, 0o600)
                     except OSError:
                         pass
-            else:
-                cur = _load_runtime_ai_keys()
-                for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY"):
-                    if k in data:
-                        val = str(data.get(k) or "").strip()
-                        if val:
-                            cur[k] = val
-                        else:
-                            cur.pop(k, None)
-                os.makedirs(CACHE_DIR, exist_ok=True)
-                with open(RUNTIME_AI_KEYS_FILE, "w", encoding="utf-8") as af:
-                    json.dump(cur, af)
-                try:
-                    os.chmod(RUNTIME_AI_KEYS_FILE, 0o600)
-                except OSError:
-                    pass
             return self._json(200, {
                 "ok": True,
                 "whisper": _whisper_configured(),
@@ -1376,38 +1591,39 @@ class Handler(BaseHTTPRequestHandler):
                 },
             })
         if u.path == "/proxy":
-            length = int(self.headers.get("Content-Length") or "0")
-            if length <= 0 or length > 8192:
+            length = _safe_content_length(self.headers, 8192)
+            if length is None:
                 return self._json(400, {"error": "invalid payload size"})
             try:
                 body = self.rfile.read(length).decode("utf-8", "ignore")
                 data = json.loads(body) if body.strip().startswith("{") else {"proxy": body}
             except Exception:
                 return self._json(400, {"error": "invalid JSON body"})
-            if data.get("clear"):
-                if os.path.exists(RUNTIME_PROXY_FILE):
-                    try:
-                        os.remove(RUNTIME_PROXY_FILE)
-                    except OSError:
-                        pass
+            with RUNTIME_CFG_LOCK:
+                if data.get("clear"):
+                    if os.path.exists(RUNTIME_PROXY_FILE):
+                        try:
+                            os.remove(RUNTIME_PROXY_FILE)
+                        except OSError:
+                            pass
+                    px, px_src = active_proxy_info()
+                    return self._json(200, {"ok": True, "proxySaved": bool(px), "proxySource": px_src})
+                px_val = str(data.get("proxy") or "").strip()
+                if not re.match(r"^(https?|socks[45]h?)://[^\s]+$", px_val, re.I):
+                    return self._json(400, {"error": "enter a valid proxy URL (http://, https://, or socks5://)"})
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                with open(RUNTIME_PROXY_FILE, "w", encoding="utf-8") as pf:
+                    pf.write(px_val + "\n")
+                try:
+                    os.chmod(RUNTIME_PROXY_FILE, 0o600)
+                except OSError:
+                    pass
                 px, px_src = active_proxy_info()
-                return self._json(200, {"ok": True, "proxySaved": bool(px), "proxySource": px_src})
-            px_val = str(data.get("proxy") or "").strip()
-            if not re.match(r"^(https?|socks[45]h?)://[^\s]+$", px_val, re.I):
-                return self._json(400, {"error": "enter a valid proxy URL (http://, https://, or socks5://)"})
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            with open(RUNTIME_PROXY_FILE, "w", encoding="utf-8") as pf:
-                pf.write(px_val + "\n")
-            try:
-                os.chmod(RUNTIME_PROXY_FILE, 0o600)
-            except OSError:
-                pass
-            px, px_src = active_proxy_info()
             return self._json(200, {"ok": True, "proxySaved": bool(px), "proxySource": px_src})
         if u.path != "/cookies":
             return self._json(404, {"error": "not found"})
-        length = int(self.headers.get("Content-Length") or "0")
-        if length <= 0 or length > 524288:
+        length = _safe_content_length(self.headers, 524288)
+        if length is None:
             return self._json(400, {"error": "invalid payload size"})
         try:
             body = self.rfile.read(length).decode("utf-8", "ignore")
@@ -1415,52 +1631,58 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._json(400, {"error": "invalid JSON body"})
         env_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
-        if data.get("clear"):
-            for p in (RUNTIME_COOKIES_FILE, env_path):
-                if p and os.path.exists(p):
+        with RUNTIME_CFG_LOCK:
+            if data.get("clear"):
+                for p in (RUNTIME_COOKIES_FILE, env_path):
+                    if p and os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+                cpath, csrc = active_cookies_info()
+                saved = bool(cpath)
+                return self._json(200, {"ok": True, "cookiesSaved": saved, "cookies_saved": saved, "cookiesSource": csrc})
+            txt = str(data.get("cookies") or "").strip()
+            if len(txt) < 16:
+                return self._json(400, {"error": "paste valid Netscape youtube.com cookies text"})
+            written_path = ""
+            if env_path:
+                try:
+                    os.makedirs(os.path.dirname(env_path) or ".", exist_ok=True)
+                    with open(env_path, "w", encoding="utf-8") as cf:
+                        cf.write(txt + "\n")
                     try:
-                        os.remove(p)
+                        os.chmod(env_path, 0o600)
                     except OSError:
                         pass
-            cpath, csrc = active_cookies_info()
-            saved = bool(cpath)
-            return self._json(200, {"ok": True, "cookiesSaved": saved, "cookies_saved": saved, "cookiesSource": csrc})
-        txt = str(data.get("cookies") or "").strip()
-        if len(txt) < 16:
-            return self._json(400, {"error": "paste valid Netscape youtube.com cookies text"})
-        written_path = ""
-        if env_path:
-            try:
-                os.makedirs(os.path.dirname(env_path) or ".", exist_ok=True)
-                with open(env_path, "w", encoding="utf-8") as cf:
+                    written_path = env_path
+                except OSError:
+                    written_path = ""
+            if not written_path:
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                with open(RUNTIME_COOKIES_FILE, "w", encoding="utf-8") as cf:
                     cf.write(txt + "\n")
                 try:
-                    os.chmod(env_path, 0o600)
+                    os.chmod(RUNTIME_COOKIES_FILE, 0o600)
                 except OSError:
                     pass
-                written_path = env_path
-            except OSError:
-                written_path = ""
-        if not written_path:
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            with open(RUNTIME_COOKIES_FILE, "w", encoding="utf-8") as cf:
-                cf.write(txt + "\n")
-            try:
-                os.chmod(RUNTIME_COOKIES_FILE, 0o600)
-            except OSError:
-                pass
-            written_path = RUNTIME_COOKIES_FILE
-        cpath, csrc = active_cookies_info()
+                written_path = RUNTIME_COOKIES_FILE
+            cpath, csrc = active_cookies_info()
         return self._json(200, {"ok": True, "cookiesSaved": bool(cpath), "cookies_saved": bool(cpath), "cookiesSource": csrc})
 
     def do_DELETE(self):
         u = urlparse(self.path)
+        if u.path in ("/ai-keys", "/proxy", "/cookies"):
+            auth_ok, auth_err = _authorize_admin(self.headers)
+            if not auth_ok:
+                return self._json(403, {"error": auth_err})
         if u.path == "/ai-keys":
-            try:
-                if os.path.exists(RUNTIME_AI_KEYS_FILE):
-                    os.remove(RUNTIME_AI_KEYS_FILE)
-            except OSError:
-                pass
+            with RUNTIME_CFG_LOCK:
+                try:
+                    if os.path.exists(RUNTIME_AI_KEYS_FILE):
+                        os.remove(RUNTIME_AI_KEYS_FILE)
+                except OSError:
+                    pass
             return self._json(200, {
                 "ok": True,
                 "whisper": _whisper_configured(),
@@ -1473,21 +1695,23 @@ class Handler(BaseHTTPRequestHandler):
                 },
             })
         if u.path == "/proxy":
-            try:
-                if os.path.exists(RUNTIME_PROXY_FILE):
-                    os.remove(RUNTIME_PROXY_FILE)
-            except OSError:
-                pass
-            px, px_src = active_proxy_info()
+            with RUNTIME_CFG_LOCK:
+                try:
+                    if os.path.exists(RUNTIME_PROXY_FILE):
+                        os.remove(RUNTIME_PROXY_FILE)
+                except OSError:
+                    pass
+                px, px_src = active_proxy_info()
             return self._json(200, {"ok": True, "proxySaved": bool(px), "proxySource": px_src})
         if u.path != "/cookies":
             return self._json(404, {"error": "not found"})
-        try:
-            if os.path.exists(RUNTIME_COOKIES_FILE):
-                os.remove(RUNTIME_COOKIES_FILE)
-        except OSError:
-            pass
-        saved = bool(active_cookies_file())
+        with RUNTIME_CFG_LOCK:
+            try:
+                if os.path.exists(RUNTIME_COOKIES_FILE):
+                    os.remove(RUNTIME_COOKIES_FILE)
+            except OSError:
+                pass
+            saved = bool(active_cookies_file())
         return self._json(200, {"ok": True, "cookiesSaved": saved, "cookies_saved": saved})
 
     def _yt_api(self, q):
@@ -1507,10 +1731,10 @@ class Handler(BaseHTTPRequestHandler):
         req = Request(target, headers={"Referer": YOUTUBE_REFERER, "Accept": "application/json"})
         try:
             with urlopen(req, timeout=15) as resp:
-                raw = resp.read()
+                raw = resp.read(5_000_000)
                 status = resp.status
         except HTTPError as he:
-            raw = he.read()
+            raw = he.read(1_000_000)
             status = he.code
         except Exception as exc:
             return self._json(502, {"error": {"message": f"upstream YouTube API error: {exc}"}})
@@ -1558,6 +1782,7 @@ class Handler(BaseHTTPRequestHandler):
                 "warpErr": WARP_LAST_ERR,
                 "lastItReason": LAST_IT_REASON,
                 "ytdlpVersion": YTDLP_VERSION,
+                "ownerTokenRequired": bool(os.environ.get("CLIPSME_OWNER_TOKEN", "").strip()),
                 "lastDownload": LAST_DOWNLOAD_STATUS,
             })
         if u.path == "/yt-api":
@@ -1587,12 +1812,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"lang": lang, "lines": [{"t": x["t"], "text": x["text"]} for x in lines]}) if lines else self._json(404, {"error": "no captions found", "lines": []})
         if u.path == "/analyze":
             q = parse_qs(u.query)
+            url_in = (q.get("url") or [""])[0].strip()
+            if url_in and (urlparse(url_in).hostname or "").lower() not in ALLOWED_HOSTS:
+                return self._json(400, {"error": "host not allowed"})
+            min_len = _safe_float((q.get("min_len") or ["60"])[0], 60.0, 60.0, 600.0)
+            max_len = _safe_float((q.get("max_len") or ["72"])[0], 72.0, min_len, 900.0)
             res, err = method1_analyze(
-                url=(q.get("url") or [""])[0].strip(),
+                url=url_in,
                 file_name=(q.get("file") or [""])[0].strip(),
-                min_len=float((q.get("min_len") or ["60"])[0]),
-                max_len=float((q.get("max_len") or ["72"])[0]),
-                count=min(24, max(1, int((q.get("count") or ["10"])[0]))),
+                min_len=min_len,
+                max_len=max_len,
+                count=_safe_int((q.get("count") or ["10"])[0], 10, 1, 24),
                 lang=re.sub(r"[^a-zA-Z0-9_-]", "", (q.get("lang") or ["en"])[0]) or "en",
             )
             return self._json(200, res) if res else self._json(502, {"error": err or "analyze failed"})
@@ -1613,10 +1843,8 @@ class Handler(BaseHTTPRequestHandler):
             if not clip_path:
                 return self._json(502, {"error": cerr or "clip trim failed"})
             name = os.path.basename(clip_path)
-            proto = self.headers.get("X-Forwarded-Proto", "http")
-            host = self.headers.get("Host", f"127.0.0.1:{PORT}")
             self.send_response(302)
-            self.send_header("Location", f"{proto}://{host}/file/{quote(name)}?trimmed=1")
+            self.send_header("Location", _safe_file_redirect(self.headers, name, "?trimmed=1"))
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
             self.send_header("Content-Length", "0")
@@ -1624,12 +1852,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/download":
             q = parse_qs(u.query)
-            url = (q.get("url") or [""])[0]
+            url = (q.get("url") or [""])[0].strip()
             quality = (q.get("quality") or ["1080"])[0]
             if not re.fullmatch(r"\d{3,4}", quality):
                 quality = "1080"
             if not url:
                 return self._json(400, {"error": "missing url"})
+            if (urlparse(url).hostname or "").lower() not in ALLOWED_HOSTS:
+                return self._json(400, {"error": "host not allowed"})
             path, err = fetch(url, quality)
             if not path:
                 if err == "YouTube bot-check":
@@ -1648,10 +1878,8 @@ class Handler(BaseHTTPRequestHandler):
                 path = t_path
                 trimmed_q = "?trimmed=1"
             name = os.path.basename(path)
-            proto = self.headers.get("X-Forwarded-Proto", "http")
-            host = self.headers.get("Host", f"127.0.0.1:{PORT}")
             self.send_response(302)
-            self.send_header("Location", f"{proto}://{host}/file/{quote(name)}{trimmed_q}")
+            self.send_header("Location", _safe_file_redirect(self.headers, name, trimmed_q))
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
             self.send_header("Content-Length", "0")

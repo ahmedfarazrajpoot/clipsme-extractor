@@ -85,6 +85,81 @@ class DownloadTest(unittest.TestCase):
         for c in result["clips"]:
             self.assertGreaterEqual(c["end"] - c["start"], 60)
 
+    def test_1a_security_and_negative_paths(self):
+        import io
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(server, "CACHE_DIR", td), \
+                 patch.object(server, "RUNTIME_COOKIES_FILE", str(Path(td) / "yt_cookies.txt")), \
+                 patch.object(server, "RUNTIME_PROXY_FILE", str(Path(td) / "yt_proxy.txt")), \
+                 patch.object(server, "RUNTIME_AI_KEYS_FILE", str(Path(td) / "ai_keys.json")):
+                # Health masks secret mount path
+                sec_file = Path(td) / "secret_cookies.txt"
+                sec_file.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n")
+                with patch.dict(server.os.environ, {"YTDLP_COOKIES_FILE": str(sec_file)}):
+                    _, src = server.active_cookies_info()
+                    self.assertEqual(src, "env-secret")
+
+                # Admin route rejects disallowed Origin and missing CLIPSME_OWNER_TOKEN
+                ok, err = server._authorize_admin({"Origin": "https://evil.example"})
+                self.assertFalse(ok)
+                self.assertIn("forbidden origin", err)
+                with patch.dict(server.os.environ, {"CLIPSME_OWNER_TOKEN": "topsecret-token"}):
+                    ok2, _ = server._authorize_admin({"Origin": "https://ahmedfarazrajpoot.github.io"})
+                    self.assertFalse(ok2)
+                    ok3, _ = server._authorize_admin({
+                        "Origin": "https://ahmedfarazrajpoot.github.io",
+                        "X-ClipsMe-Owner-Token": "topsecret-token",
+                    })
+                    self.assertTrue(ok3)
+
+                # Safe numeric parsing & redirect hardening
+                self.assertIsNone(server._safe_content_length({"Content-Length": "abc"}, 1000))
+                self.assertIsNone(server._safe_content_length({"Content-Length": "9999"}, 1000))
+                self.assertEqual(server._safe_float("nan", 60.0, 60.0, 600.0), 60.0)
+                self.assertEqual(server._safe_int("bad", 10, 1, 24), 10)
+                redir = server._safe_file_redirect({"X-Forwarded-Proto": "javascript", "Host": "evil.com\r\nX-Inject: 1"}, "a.mp4")
+                self.assertTrue(redir.startswith("/file/a.mp4"))
+
+                # Upload rejects non-video bytes and accepts MP4 ftyp header
+                junk = Path(td) / "junk.bin"
+                junk.write_bytes(b"<html><script>alert(1)</script></html>")
+                mp4 = Path(td) / "ok.mp4"
+                mp4.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2")
+                with patch.object(server.shutil, "which", return_value=None):
+                    self.assertFalse(server._looks_like_video_file(str(junk)))
+                    self.assertTrue(server._looks_like_video_file(str(mp4)))
+
+                # End-to-end Handler /download host rejection returns 400
+                sent = io.BytesIO()
+                h = object.__new__(server.Handler)
+                h.path = "/download?url=https://example.com/video"
+                h.command = "GET"
+                h.headers = {"Host": "127.0.0.1:8080"}
+                h.request_version = "HTTP/1.1"
+                h.wfile = sent
+                h._headers_buffer = []
+                h.send_response = lambda code, msg=None: h._headers_buffer.append(code)
+                h.send_header = lambda k, v: None
+                h.end_headers = lambda: None
+                h.do_GET()
+                self.assertEqual(h._headers_buffer[0], 400)
+                self.assertEqual(json.loads(sent.getvalue().decode())["error"], "host not allowed")
+
+    def test_1b_prune_cache_keeps_newest_within_limit(self):
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            f1 = Path(td) / "old.mp4"
+            f2 = Path(td) / "new.mp4"
+            f1.write_bytes(b"a" * (600 * 1024))
+            f2.write_bytes(b"b" * (600 * 1024))
+            os.utime(f1, (1000, 1000))
+            os.utime(f2, (2000, 2000))
+            with patch.object(server, "CACHE_DIR", td), patch.object(server, "CACHE_MAX_MB", 1):
+                server.prune_cache()
+            self.assertFalse(f1.exists())
+            self.assertTrue(f2.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
