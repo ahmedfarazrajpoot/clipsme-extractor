@@ -82,10 +82,12 @@ ALLOWED_HOSTS = {
     "x.com", "twitter.com", "www.twitch.tv", "twitch.tv",
     "vimeo.com", "www.vimeo.com",
 }
-LOCKS = {}
+import weakref
+LOCKS = weakref.WeakValueDictionary()
 LOCKS_GUARD = threading.Lock()
 RUNTIME_CFG_LOCK = threading.Lock()
-ALLOWED_ADMIN_HOSTS = {"ahmedfarazrajpoot.github.io", "clipsme.vercel.app", "127.0.0.1", "localhost"}
+ADMIN_ORIGINS = {"https://ahmedfarazrajpoot.github.io", "https://clipsme.vercel.app",
+                 "http://127.0.0.1:8787", "http://localhost:8787"}
 
 
 def video_key(url):
@@ -145,9 +147,6 @@ def active_proxy_url():
 
 def _get_lock(name):
     with LOCKS_GUARD:
-        if len(LOCKS) > 512:
-            for k in [k for k, lk in LOCKS.items() if k != name and not lk.locked()][:256]:
-                LOCKS.pop(k, None)
         return LOCKS.setdefault(name, threading.Lock())
 
 
@@ -166,13 +165,13 @@ def prune_cache():
             st = os.stat(p)
         except OSError:
             continue
-        if f.endswith((".tmp", ".part")) and now - st.st_mtime > 1800:
+        if f.endswith((".tmp", ".part", ".tmp.mp4", ".it.v.mp4", ".it.a.m4a")) and now - st.st_mtime > 1800:
             try:
                 os.remove(p)
             except OSError:
                 pass
             continue
-        if f.endswith((".mp4", ".webm", ".mkv", ".part")):
+        if f.endswith((".mp4", ".webm", ".mkv")) and not f.endswith((".tmp.mp4", ".it.v.mp4")):
             files.append((p, st.st_mtime, st.st_size))
     total = sum(sz for _, _, sz in files)
     if total <= CACHE_MAX_MB * 1024 * 1024:
@@ -188,8 +187,21 @@ def prune_cache():
 
 
 def _extract_yt_id(url):
-    m = re.search(r"(?:youtu\.be/|v=|shorts/|embed/|live/)([A-Za-z0-9_-]{11})", url or "")
-    return m.group(1) if m else ""
+    try:
+        parsed = urlparse(url or "")
+        host = parsed.hostname or ""
+    except ValueError:
+        return ""
+    if parsed.scheme not in ("http", "https"):
+        return ""
+    parts = parsed.path.strip("/").split("/")
+    if host in ("youtu.be", "www.youtu.be"):
+        key = parts[0]
+    elif host in ("youtube.com", "youtube-nocookie.com") or host.endswith((".youtube.com", ".youtube-nocookie.com")):
+        key = parts[1] if len(parts)>1 and parts[0] in ("shorts","embed","live","v") else (parse_qs(parsed.query).get("v") or [""])[0]
+    else:
+        return ""
+    return key if re.fullmatch(r"[A-Za-z0-9_-]{11}",key) else ""
 
 
 _IT_VISITOR_VAL = ""
@@ -675,10 +687,20 @@ def _region_unavailable(reason):
     return bool(re.search(r"(?:not (?:made (?:this |the )?video )?available|unavailable|blocked) in (?:your|this) (?:country|region)|geo[- ]restricted", reason or "", re.I))
 
 
+def _source_host(url):
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme in ("http","https") and parsed.username is None and parsed.port in (None,80,443):
+            return parsed.hostname or ""
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return ""
+
+
 def fetch(url, quality):
     """Download+merge url to cache, return (filename, error)."""
     global LAST_DOWNLOAD_STATUS, LAST_IT_REASON
-    host = (urlparse(url).hostname or "").lower()
+    host = _source_host(url)
     if host not in ALLOWED_HOSTS:
         return None, "host not allowed"
     key = video_key(url + "|" + quality)
@@ -1186,7 +1208,8 @@ def _opencv_face_focus_batch(src_path, times):
                 continue
             _, w = frame.shape[:2]
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            boxes = cas.detectMultiScale(gray, 1.1, 5, minSize=(24, 24))
+            with _CV2_CASCADE_LOCK:
+                boxes = cas.detectMultiScale(gray, 1.1, 5, minSize=(24, 24))
             if len(boxes):
                 bx, _, bw, _ = max(boxes, key=lambda b: b[2] * b[3])
                 out[idx] = round(min(0.92, max(0.08, (bx + bw / 2.0) / max(1, w))), 3)
@@ -1403,25 +1426,18 @@ def _authorize_admin(headers):
     """Gate mutating admin routes (/cookies, /proxy, /ai-keys) against unauthenticated third-party callers."""
     owner_tok = os.environ.get("CLIPSME_OWNER_TOKEN", "").strip()
     origin = str(headers.get("Origin") or "").strip()
-    if origin:
-        parsed_o = urlparse(origin)
-        if parsed_o.scheme not in ("http", "https") or (parsed_o.hostname or "").lower() not in ALLOWED_ADMIN_HOSTS:
-            return False, "forbidden origin"
+    if origin and origin not in ADMIN_ORIGINS:
+        return False, "forbidden origin"
     if owner_tok:
         sent = str(headers.get("X-ClipsMe-Owner-Token") or "").strip()
         if not sent:
             auth = str(headers.get("Authorization") or "").strip()
             if auth.lower().startswith("bearer "):
                 sent = auth[7:].strip()
-        if not sent or not hmac.compare_digest(sent, owner_tok):
+        if not sent or not hmac.compare_digest(sent.encode(), owner_tok.encode()):
             return False, "owner token required"
         return True, ""
-    if origin:
-        return True, ""
-    host_hdr = str(headers.get("Host") or "").split(":", 1)[0].strip().lower()
-    if host_hdr in ("127.0.0.1", "localhost", "[::1]"):
-        return True, ""
-    return False, "admin route requires allowed origin or CLIPSME_OWNER_TOKEN"
+    return False, "Server settings are read-only until CLIPSME_OWNER_TOKEN is configured."
 
 
 def _looks_like_video_file(path):
@@ -1448,29 +1464,25 @@ def _looks_like_video_file(path):
     return False
 
 
+def _valid_range(start, end):
+    return all(re.fullmatch(r"\d+(?:\.\d+)?", x) and math.isfinite(float(x))
+               for x in (start, end)) and float(end) > float(start)
+
+
 def _safe_file_redirect(headers, name, trimmed_q=""):
-    proto = str(headers.get("X-Forwarded-Proto") or "http").strip().lower()
-    if proto not in ("http", "https"):
-        proto = "http"
-    host = str(headers.get("Host") or "").strip()
-    if host and re.fullmatch(r"[A-Za-z0-9.\-:\[\]]{1,255}", host):
-        return f"{proto}://{host}/file/{quote(name)}{trimmed_q}"
     return f"/file/{quote(name)}{trimmed_q}"
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
-        sys.stderr.write("%s - %s\n" % (self.address_string(), a[0] % a[1:]))
+        # Do not write full video links or query credentials to the access log.
+        sys.stderr.write("%s %s %s\n" % (self.command, self.path.partition("?")[0][:100], a[2] if len(a)>2 else "-"))
 
     def _cors_origin(self):
         path = urlparse(self.path).path
         if path in ("/cookies", "/proxy", "/ai-keys"):
             origin = str(self.headers.get("Origin") or "").strip()
-            if origin:
-                po = urlparse(origin)
-                if po.scheme in ("http", "https") and (po.hostname or "").lower() in ALLOWED_ADMIN_HOSTS:
-                    return origin
-            return "https://ahmedfarazrajpoot.github.io"
+            return origin if origin in ADMIN_ORIGINS else "https://ahmedfarazrajpoot.github.io"
         return "*"
 
     def _json(self, code, obj):
@@ -1478,6 +1490,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", self._cors_origin())
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -1490,6 +1503,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", self._cors_origin())
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, X-Goog-Api-Key, X-ClipsMe-Owner-Token, Authorization")
         self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
@@ -1508,7 +1522,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, dict):
                 return self._json(400, {"error": "invalid JSON body"})
             url_in = str(data.get("url") or "").strip()
-            if url_in and (urlparse(url_in).hostname or "").lower() not in ALLOWED_HOSTS:
+            if url_in and _source_host(url_in) not in ALLOWED_HOSTS:
                 return self._json(400, {"error": "host not allowed"})
             min_len = _safe_float(data.get("min_len"), 60.0, 60.0, 600.0)
             max_len = _safe_float(data.get("max_len"), 72.0, min_len, 900.0)
@@ -1746,14 +1760,15 @@ class Handler(BaseHTTPRequestHandler):
             raw = he.read(1_000_000)
             status = he.code
         except Exception as exc:
-            return self._json(502, {"error": {"message": f"upstream YouTube API error: {exc}"}})
+            return self._json(502, {"error": {"message": "YouTube API request failed"}})
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(raw)
+        if self.command != "HEAD":
+            self.wfile.write(raw)
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -1786,12 +1801,13 @@ class Handler(BaseHTTPRequestHandler):
                     "openai": bool(active_ai_key("OPENAI_API_KEY")),
                 },
                 "hasPotScript": os.path.isfile(POT_SCRIPT),
-                "potErr": POT_LAST_ERR,
+                "potErr": "Unavailable" if POT_LAST_ERR else "",
                 "warpReady": warp_alive(),
-                "warpErr": WARP_LAST_ERR,
-                "lastItReason": LAST_IT_REASON,
+                "warpErr": "Unavailable" if WARP_LAST_ERR else "",
+                "lastItReason": "Unavailable" if LAST_IT_REASON else "",
                 "ytdlpVersion": YTDLP_VERSION,
-                "ownerTokenRequired": bool(os.environ.get("CLIPSME_OWNER_TOKEN", "").strip()),
+                "ownerTokenRequired": True,
+                "adminConfigured": bool(os.environ.get("CLIPSME_OWNER_TOKEN", "").strip()),
                 "lastDownload": LAST_DOWNLOAD_STATUS,
             })
         if u.path == "/yt-api":
@@ -1822,7 +1838,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/analyze":
             q = parse_qs(u.query)
             url_in = (q.get("url") or [""])[0].strip()
-            if url_in and (urlparse(url_in).hostname or "").lower() not in ALLOWED_HOSTS:
+            if url_in and _source_host(url_in) not in ALLOWED_HOSTS:
                 return self._json(400, {"error": "host not allowed"})
             min_len = _safe_float((q.get("min_len") or ["60"])[0], 60.0, 60.0, 600.0)
             max_len = _safe_float((q.get("max_len") or ["72"])[0], 72.0, min_len, 900.0)
@@ -1846,7 +1862,7 @@ class Handler(BaseHTTPRequestHandler):
             start_s, end_s = (q.get("start") or [""])[0], (q.get("end") or [""])[0]
             ratio = (q.get("ratio") or ["9:16"])[0]
             fx_s = (q.get("fx") or ["0.5"])[0]
-            if not (re.fullmatch(r"\d+(\.\d+)?", start_s) and re.fullmatch(r"\d+(\.\d+)?", end_s) and float(end_s) > float(start_s)):
+            if not _valid_range(start_s, end_s):
                 return self._json(400, {"error": "valid start and end seconds required"})
             clip_path, cerr = trim_and_crop_clip(src_path, float(start_s), float(end_s), ratio, float(fx_s) if re.fullmatch(r"0(\.\d+)?|1(\.0+)?", fx_s) else 0.5)
             if not clip_path:
@@ -1860,15 +1876,19 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if u.path == "/download":
-            q = parse_qs(u.query)
+            q = parse_qs(u.query, keep_blank_values=True)
             url = (q.get("url") or [""])[0].strip()
             quality = (q.get("quality") or ["1080"])[0]
             if not re.fullmatch(r"\d{3,4}", quality):
                 quality = "1080"
             if not url:
                 return self._json(400, {"error": "missing url"})
-            if (urlparse(url).hostname or "").lower() not in ALLOWED_HOSTS:
+            if _source_host(url) not in ALLOWED_HOSTS:
                 return self._json(400, {"error": "host not allowed"})
+            start_s = q.get("start", [""])[0].strip()
+            end_s = q.get("end", [""])[0].strip()
+            if ("start" in q or "end" in q) and not _valid_range(start_s,end_s):
+                return self._json(400, {"error":"valid start and end seconds required"})
             path, err = fetch(url, quality)
             if not path:
                 if err == "YouTube bot-check":
@@ -1877,11 +1897,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(403, {"code": "youtube_region_unavailable", "error": "Video unavailable in this region"})
                 return self._json(502, {"error": err or "no route answered"})
             trimmed_q = ""
-            start_s = (q.get("start") or [""])[0].strip()
-            end_s = (q.get("end") or [""])[0].strip()
             ratio = (q.get("ratio") or ["9:16"])[0].strip()
             fx_s = (q.get("fx") or ["0.5"])[0].strip()
-            if re.fullmatch(r"\d+(\.\d+)?", start_s) and re.fullmatch(r"\d+(\.\d+)?", end_s) and float(end_s) > float(start_s):
+            if start_s:
                 fx_v = float(fx_s) if re.fullmatch(r"0(\.\d+)?|1(\.0+)?", fx_s) else 0.5
                 t_path, err = trim_and_crop_clip(path, float(start_s), float(end_s), ratio, fx_v)
                 if not t_path:

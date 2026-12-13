@@ -2,3 +2,14 @@ __pycache__/
 *.pyc
 cache/
 .DS_Store
+
+# Local configuration and media
+.env
+.env.*
+!.env.example
+cookies.txt
+yt_cookies.txt
+*.mp4
+*.webm
+*.mkv
+node_modules/

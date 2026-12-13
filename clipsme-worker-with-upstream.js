@@ -8,7 +8,7 @@ function isSafePublicHttpUrl(raw) {
     var u = new URL(raw);
     if (u.protocol !== "https:" && u.protocol !== "http:") return false;
     var h = (u.hostname || "").toLowerCase();
-    if (!h || h === "localhost" || h.endsWith(".local") || h.endsWith(".internal") || /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.indexOf(":") > -1) return false;
+    if (u.username || u.password || u.port || h.endsWith(".") || !h.includes(".") || h.endsWith(".localhost") || h === "localhost" || h.endsWith(".local") || h.endsWith(".internal") || /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.indexOf(":") > -1) return false;
     return true;
   } catch (e) { return false; }
 }
@@ -21,16 +21,15 @@ async function handleRequest(request) {
     "Access-Control-Expose-Headers": "Content-Disposition, X-ClipsMe-Trimmed"
   };
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+  if (request.method !== "GET") return new Response(null, {status:405,headers:cors});
+  function redirect(location) {
+    return new Response(null, {status:302,headers:Object.assign({},cors,{Location:location})});
+  }
   var reqUrl = new URL(request.url);
   var target = (reqUrl.searchParams.get("url") || "").trim();
-  var quality = /^\d{3,4}$/.test(reqUrl.searchParams.get("quality") || "") ? reqUrl.searchParams.get("quality") : "720";
+  var quality = /^\d{3,4}$/.test(reqUrl.searchParams.get("quality") || "") ? reqUrl.searchParams.get("quality") : "1080";
   if (!isSafePublicHttpUrl(target)) return new Response(JSON.stringify({ error: "valid public http(s) url required" }), { status: 400, headers: Object.assign({}, cors, {"Content-Type": "application/json"}) });
-  if (/^https?:\/\//i.test(UPSTREAM)) return Response.redirect(UPSTREAM.replace(/\/+$/, "") + "/download?url=" + encodeURIComponent(target) + "&quality=" + encodeURIComponent(quality), 302);
-  if (/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(target)) return Response.redirect(target, 302);
-  try {
-    var res = await fetch(target, { redirect: "follow" });
-    var ct = res.headers.get("content-type") || "";
-    if (res.ok && isSafePublicHttpUrl(res.url) && (/video\//.test(ct) || /octet-stream/.test(ct))) return Response.redirect(res.url, 302);
-  } catch (err) {}
+  if (/^https?:\/\//i.test(UPSTREAM)) return redirect(UPSTREAM.replace(/\/+$/, "") + "/download?url=" + encodeURIComponent(target) + "&quality=" + encodeURIComponent(quality));
+  if (/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(target)) return redirect(target);
   return new Response(JSON.stringify({ error: "not a direct video file - set UPSTREAM in this Worker code to your own extractor endpoint for platform pages" }), { status: 502, headers: Object.assign({}, cors, {"Content-Type": "application/json"}) });
 }
