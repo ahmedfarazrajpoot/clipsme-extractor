@@ -61,6 +61,14 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(server.LAST_DOWNLOAD_STATUS, "Bot-check")
         self.assertNotIn("--cookies", self.run_cmd.call_args.args[0])
 
+    def test_region_error_returns_to_client_without_waiting_for_more_attempts(self):
+        self.run_cmd.return_value = subprocess.CompletedProcess([], 1, stderr=
+            "The uploader has not made this video available in your country.\nNo formats.")
+        self.assertEqual(server.fetch(self.url, "1080"), (None, "Video unavailable in this region"))
+        self.assertEqual(self.run_cmd.call_count, 1)
+        server._try_mirror_download.assert_not_called()
+        self.assertFalse(server._region_unavailable("This video is private"))
+
     def test_other_platform_does_not_get_youtube_cookies(self):
         self.run_cmd.return_value = subprocess.CompletedProcess([], 1, stderr="unavailable")
         self.assertEqual(server.fetch("https://vimeo.com/12345", "720"), (None, "unavailable"))

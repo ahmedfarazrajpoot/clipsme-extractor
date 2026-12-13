@@ -312,7 +312,6 @@ def _try_innertube_2amb(yt_id, quality, out_path, cookies_path="", proxy_url="")
             "clientVersion": cl["clientVersion"],
             "userAgent": cl["userAgent"],
             "hl": "en",
-            "gl": "US",
             "timeZone": "UTC",
             "utcOffsetMinutes": 0,
         }
@@ -672,6 +671,10 @@ def _run_download(cmd, url, cookies_path=""):
         return subprocess.run(cmd + ["--", url], capture_output=True, text=True, timeout=600)
 
 
+def _region_unavailable(reason):
+    return bool(re.search(r"(?:not (?:made (?:this |the )?video )?available|unavailable|blocked) in (?:your|this) (?:country|region)|geo[- ]restricted", reason or "", re.I))
+
+
 def fetch(url, quality):
     """Download+merge url to cache, return (filename, error)."""
     global LAST_DOWNLOAD_STATUS, LAST_IT_REASON
@@ -705,6 +708,9 @@ def fetch(url, quality):
                 prune_cache()
                 LAST_DOWNLOAD_STATUS = "OK"
                 return out, None
+            if _region_unavailable(it_reason):
+                LAST_DOWNLOAD_STATUS = "Region unavailable"
+                return None, "Video unavailable in this region"
             ensure_pot_server()
         has_node = bool(shutil.which("node"))
         client_attempts = []
@@ -770,6 +776,9 @@ def fetch(url, quality):
                 LAST_DOWNLOAD_STATUS = "OK"
                 return out, None
             err = (run.stderr or "").strip().splitlines()
+            if is_yt and any(_region_unavailable(line) for line in err):
+                LAST_DOWNLOAD_STATUS = "Region unavailable"
+                return None, "Video unavailable in this region"
             if is_yt and any(re.search(r"sign in to confirm.*bot", line, re.I) for line in err):
                 bot_check = True
                 continue
@@ -1011,7 +1020,7 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
         for cl in _IT_CLIENTS[:2]:
             body = {
                 "videoId": yt_id, "params": "2AMB",
-                "context": {"client": {"clientName": cl["clientName"], "clientVersion": cl["clientVersion"], "userAgent": cl["userAgent"], "hl": "en", "gl": "US", **({"visitorData": visitor} if visitor else {})}},
+                "context": {"client": {"clientName": cl["clientName"], "clientVersion": cl["clientVersion"], "userAgent": cl["userAgent"], "hl": "en", **({"visitorData": visitor} if visitor else {})}},
                 "racyCheckOk": True, "contentCheckOk": True,
             }
             hdrs = {
@@ -1864,6 +1873,8 @@ class Handler(BaseHTTPRequestHandler):
             if not path:
                 if err == "YouTube bot-check":
                     return self._json(502, {"code": "youtube_bot_check", "error": err})
+                if _region_unavailable(err):
+                    return self._json(403, {"code": "youtube_region_unavailable", "error": "Video unavailable in this region"})
                 return self._json(502, {"error": err or "no route answered"})
             trimmed_q = ""
             start_s = (q.get("start") or [""])[0].strip()
