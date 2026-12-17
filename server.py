@@ -1163,7 +1163,30 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
                 except Exception:
                     pass
             return info, lines
-    return None, []
+         # Fallback: yt-dlp with cookies + PO-token provider
+      try:
+          ensure_pot_server()
+          cmd = ["yt-dlp", "-4", "--ignore-config", "--no-playlist", "--no-warnings",
+                 "--socket-timeout", "15", "--dump-single-json", "--skip-download"]
+          if shutil.which("node"):
+              cmd += ["--js-runtimes", "node"]
+          ck = active_cookies_file()
+          if ck:
+              cmd += ["--cookies", ck]
+          cmd.append(f"https://www.youtube.com/watch?v={yt_id}")
+          run = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+          if run.returncode == 0 and run.stdout.strip():
+              d = json.loads(run.stdout)
+              if d.get("duration"):
+                  return {"id": yt_id, "title": d.get("title") or "",
+                          "duration": int(d["duration"]), "lengthSeconds": int(d["duration"]),
+                          "thumbnail": f"https://i.ytimg.com/vi/{yt_id}/maxresdefault.jpg",
+                          "uploader": d.get("uploader") or "",
+                          "view_count": int(d.get("view_count") or 0)}, []
+          print("info yt-dlp fallback failed:", (run.stderr or "")[-300:], flush=True)
+      except Exception as exc:
+          print("info yt-dlp fallback error:", exc, flush=True) 
+           return None, []
 
 
 _SF_VIRAL_WORDS = ("no way", "wait", "what", "crazy", "insane", "oh my god", "unbelievable", "shocking", "finally", "secret", "never", "mistake", "truth", "actually", "stop")
