@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import server
 
@@ -23,6 +23,7 @@ class Audit(unittest.TestCase):
             RUNTIME_COOKIES_FILE=str(self.tmp/"cookies.txt"), RUNTIME_PROXY_FILE=str(self.tmp/"proxy.txt"),
             RUNTIME_AI_KEYS_FILE=str(self.tmp/"ai.json")))
         self.enterContext(patch.dict(os.environ, {"CLIPSME_OWNER_TOKEN":""}))
+        self.enterContext(patch.multiple(server, _request_counts={}, _request_minute=-1, _quota_day=-1, _quota_used=0))
         self.enterContext(patch.object(server,"urlopen",side_effect=AssertionError("offline")))
         self.enterContext(patch.object(server.subprocess,"run",side_effect=AssertionError("offline")))
 
@@ -71,21 +72,30 @@ class Audit(unittest.TestCase):
         with patch.object(server,"fetch",return_value=("source",None)) as fetch,patch.object(server,"trim_and_crop_clip",return_value=("0123456789abcdef.mp4",None)) as cut:
             status,_,headers=self.call("/download",url=URL,start=12,end=78,quality="1080")
             self.assertEqual(status,302)
-            self.assertTrue(headers["Location"].endswith("/file/0123456789abcdef.mp4?trimmed=1"))
+            location = urlsplit(headers["Location"])
+            self.assertEqual(location.path, "/file/0123456789abcdef.mp4")
+            query = parse_qs(location.query)
+            self.assertEqual(query["trimmed"], ["1"])
+            self.assertTrue(server._file_authorized("0123456789abcdef.mp4", query))
             cut.assert_called_once()
             fetch.reset_mock()
             for bad in ["-2","bad","78","80"]:
                 self.assertEqual(self.call("/download",url=URL,start=bad,end=78)[0],400)
+            self.assertEqual(self.call("/download",url=URL,start=0,end=server.MAX_CLIP_SECONDS+1)[0],400)
+            self.assertEqual(self.call("/download","HEAD",url=URL)[0],405)
             fetch.assert_not_called()
 
     def test_076(self):
         bad=self.call("/upload","POST",b"not video"*1024)
-        self.assertEqual(bad[0],400)
+        self.assertEqual(bad[0],403)
         self.assertFalse(list(self.tmp.glob("*.tmp")))
-        self.assertEqual(self.call("/clip",file="a"*16+".mp4",start=0,end=60)[0],404)
-        with patch.object(server,"method1_analyze",return_value=({"clips":[]},None)) as analyze:
+        self.assertEqual(self.call("/clip",file="a"*16+".mp4",start=0,end=60)[0],403)
+        self.assertEqual(self.call("/analyze",url=URL)[0],403)
+        with patch.dict(os.environ, {"CLIPSME_OWNER_TOKEN":"unit-test-token"}), patch.object(server,"method1_analyze",return_value=({"clips":[]},None)) as analyze:
+            headers={"X-ClipsMe-Owner-Token":"unit-test-token"}
+            self.assertEqual(self.call("/analyze",headers=headers,url=URL,file="a"*16+".mp4")[0],400)
             req=dict(url=URL,min_len=15,max_len=45,count=999)
-            r=self.call("/analyze",**req) if PASS==1 else self.call("/analyze","POST",json.dumps(req).encode())
+            r=self.call("/analyze",headers=headers,**req) if PASS==1 else self.call("/analyze","POST",json.dumps(req).encode(),headers)
             self.assertEqual(r[0],200)
             self.assertEqual(analyze.call_args.kwargs["count"],24)
             self.assertGreaterEqual(analyze.call_args.kwargs["min_len"],60)
@@ -96,10 +106,12 @@ class Audit(unittest.TestCase):
             self.assertEqual(self.call(path,method,b'{}')[0],403)
         with patch.dict(os.environ, {"CLIPSME_OWNER_TOKEN":"unit-test-token"}):
             headers={"X-ClipsMe-Owner-Token":"unit-test-token"}
-            self.assertEqual(self.call("/ai-keys","POST",b'{"OPENAI_API_KEY":"temporary"}',headers)[0],200)
-            self.assertTrue(Path(server.RUNTIME_AI_KEYS_FILE).exists())
-            self.assertEqual(self.call("/ai-keys","DELETE",headers=headers)[0],200)
-            self.assertFalse(Path(server.RUNTIME_AI_KEYS_FILE).exists())
+            self.assertEqual(self.call("/ai-keys","POST",b'{"OPENAI_API_KEY":"temporary"}',headers)[0],403)
+            with patch.object(server,"ENABLE_RUNTIME_SETTINGS",True):
+                self.assertEqual(self.call("/ai-keys","POST",b'{"OPENAI_API_KEY":"temporary"}',headers)[0],200)
+                self.assertTrue(Path(server.RUNTIME_AI_KEYS_FILE).exists())
+                self.assertEqual(self.call("/ai-keys","DELETE",headers=headers)[0],200)
+                self.assertFalse(Path(server.RUNTIME_AI_KEYS_FILE).exists())
             self.assertFalse(server._authorize_admin({**headers,"Origin":"http://clipsme.vercel.app"})[0])
             self.assertFalse(server._authorize_admin({**headers,"Origin":"https://clipsme.vercel.app:444"})[0])
 
@@ -114,6 +126,9 @@ class Audit(unittest.TestCase):
             self.assertEqual(self.call("/yt-api",endpoint="videos" if PASS==1 else "channels",key="input")[0],200)
             response.read.assert_called_once_with(5_000_000)
             self.assertNotIn("input",open_api.call_args.args[0].full_url)
+            with patch.object(server,"YOUTUBE_DAILY_BUDGET",1):
+                self.assertEqual(self.call("/yt-api",endpoint="search")[0],429)
+                open_api.assert_called_once()
 
     def test_080(self):
         fw,cv=MagicMock(),MagicMock()
@@ -151,7 +166,22 @@ class Audit(unittest.TestCase):
         for url in ("invalid","file:///fixture","https://example.invalid"):
             self.assertEqual(self.call("/download",url=url)[0],400)
         self.assertEqual(self.call("/file/invalid.mp4")[0],404)
-        self.assertEqual(server._safe_file_redirect({"Host":"example.invalid"},"clip.mp4"),"/file/clip.mp4")
+        name="0123456789abcdef.mp4"
+        (self.tmp/name).write_bytes(b"fixture")
+        path="/file/"+name
+        self.assertEqual(self.call(path,"HEAD")[0],404)
+        with patch.object(server.time,"time",return_value=1000):
+            location=server._file_redirect(name,"1")
+            self.assertEqual(urlsplit(location).path,path)
+            self.assertEqual(self.call(location,"HEAD")[0],200)
+            self.assertEqual(self.call(location.replace("trimmed=1","trimmed=0"),"HEAD")[0],404)
+        with patch.object(server.time,"time",return_value=1000+server.FILE_LINK_TTL_SECONDS):
+            self.assertEqual(self.call(location,"HEAD")[0],404)
+
+    def test_request_rate_limit(self):
+        with patch.object(server,"RATE_LIMIT_PER_MIN",1):
+            self.assertEqual(self.call("/v1/info",url="invalid")[0],400)
+            self.assertEqual(self.call("/download",url=URL)[0],429)
 
 if __name__=="__main__":
     unittest.main()

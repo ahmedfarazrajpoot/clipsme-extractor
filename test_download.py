@@ -126,23 +126,15 @@ class DownloadTest(unittest.TestCase):
                 self.assertIsNone(server._safe_content_length({"Content-Length": "9999"}, 1000))
                 self.assertEqual(server._safe_float("nan", 60.0, 60.0, 600.0), 60.0)
                 self.assertEqual(server._safe_int("bad", 10, 1, 24), 10)
-                redir = server._safe_file_redirect({"X-Forwarded-Proto": "javascript", "Host": "evil.com\r\nX-Inject: 1"}, "a.mp4")
+                redir = server._file_redirect("a.mp4", "0")
                 self.assertTrue(redir.startswith("/file/a.mp4"))
-
-                # Upload rejects non-video bytes and accepts MP4 ftyp header
-                junk = Path(td) / "junk.bin"
-                junk.write_bytes(b"<html><script>alert(1)</script></html>")
-                mp4 = Path(td) / "ok.mp4"
-                mp4.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2")
-                with patch.object(server.shutil, "which", return_value=None):
-                    self.assertFalse(server._looks_like_video_file(str(junk)))
-                    self.assertTrue(server._looks_like_video_file(str(mp4)))
 
                 # End-to-end Handler /download host rejection returns 400
                 sent = io.BytesIO()
                 h = object.__new__(server.Handler)
                 h.path = "/download?url=https://example.com/video"
                 h.command = "GET"
+                h.client_address = ("192.0.2.5", 1000)
                 h.headers = {"Host": "127.0.0.1:8080"}
                 h.request_version = "HTTP/1.1"
                 h.wfile = sent

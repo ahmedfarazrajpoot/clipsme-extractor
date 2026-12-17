@@ -1,8 +1,5 @@
-// ClipsMe download Worker - free Cloudflare Worker - no VPS needed
-// OPTIONAL: your own download endpoint that YOU run or choose (for example
-// your own yt-dlp server). Leave empty and this Worker only fetches direct
-// video-file links itself. Nothing is sent anywhere else.
-var UPSTREAM = "__EXTRACTOR_URL__"; // e.g. https://extractor.example.com — set when the own yt-dlp server is live; leave empty to relay direct files only
+// Redirect-only ClipsMe Worker. Set UPSTREAM to a trusted extractor HTTPS URL.
+var UPSTREAM = "";
 function isSafePublicHttpUrl(raw) {
   try {
     var u = new URL(raw);
@@ -29,7 +26,7 @@ async function handleRequest(request) {
   var target = (reqUrl.searchParams.get("url") || "").trim();
   var quality = /^\d{3,4}$/.test(reqUrl.searchParams.get("quality") || "") ? reqUrl.searchParams.get("quality") : "1080";
   if (!isSafePublicHttpUrl(target)) return new Response(JSON.stringify({ error: "valid public http(s) url required" }), { status: 400, headers: Object.assign({}, cors, {"Content-Type": "application/json"}) });
-  if (/^https?:\/\//i.test(UPSTREAM)) return redirect(UPSTREAM.replace(/\/+$/, "") + "/download?url=" + encodeURIComponent(target) + "&quality=" + encodeURIComponent(quality));
+  if (/^https:\/\//i.test(UPSTREAM)) return redirect(UPSTREAM.replace(/\/+$/, "") + "/download?url=" + encodeURIComponent(target) + "&quality=" + encodeURIComponent(quality));
   if (/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(target)) return redirect(target);
   return new Response(JSON.stringify({ error: "not a direct video file - set UPSTREAM in this Worker code to your own extractor endpoint for platform pages" }), { status: 502, headers: Object.assign({}, cors, {"Content-Type": "application/json"}) });
 }

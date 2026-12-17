@@ -34,11 +34,11 @@ import math
 import os
 import platform
 import re
+import secrets
 import shutil
 import socket
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -49,8 +49,17 @@ from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, bui
 from urllib.error import HTTPError
 
 PORT = int(os.environ.get("PORT", "8080"))
+MAX_ACTIVE_REQUESTS = max(1, int(os.environ.get("MAX_ACTIVE_REQUESTS", "6")))
+RATE_LIMIT_PER_MIN = max(1, int(os.environ.get("RATE_LIMIT_PER_MIN", "60")))
+YOUTUBE_DAILY_BUDGET = max(0, int(os.environ.get("YOUTUBE_DAILY_BUDGET", "8000")))
+MAX_CLIP_SECONDS = max(1, int(os.environ.get("MAX_CLIP_SECONDS", "900")))
+MAX_OUTPUT_BYTES = max(1, int(os.environ.get("MAX_OUTPUT_BYTES", str(256 * 1024 * 1024))))
+FILE_LINK_TTL_SECONDS = 300
+FILE_SIGNING_KEY = os.environ.get("CLIPSME_FILE_SIGNING_KEY", "").strip().encode() or secrets.token_bytes(32)
 CACHE_DIR = os.environ.get("CACHE_DIR", os.path.join(os.path.dirname(__file__), "cache"))
 CACHE_MAX_MB = int(os.environ.get("CACHE_MAX_MB", "2048"))
+ENABLE_MIRRORS = os.environ.get("ENABLE_MIRRORS") == "1"
+ENABLE_RUNTIME_SETTINGS = os.environ.get("ENABLE_RUNTIME_SETTINGS") == "1"
 COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
 ENV_COOKIES_TEXT = os.environ.get("YTDLP_COOKIES", "").strip()
 RUNTIME_COOKIES_FILE = os.path.join(CACHE_DIR, "yt_cookies.txt")
@@ -88,6 +97,76 @@ LOCKS_GUARD = threading.Lock()
 RUNTIME_CFG_LOCK = threading.Lock()
 ADMIN_ORIGINS = {"https://ahmedfarazrajpoot.github.io", "https://clipsme.vercel.app",
                  "http://127.0.0.1:8787", "http://localhost:8787"}
+_limits_lock = threading.Lock()
+_request_counts = {}
+_request_minute = -1
+_quota_day = -1
+_quota_used = 0
+
+
+class ExtractorHTTPServer(ThreadingHTTPServer):
+    def __init__(self, address, handler):
+        super().__init__(address, handler)
+        self.request_slots = threading.BoundedSemaphore(MAX_ACTIVE_REQUESTS)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(20)
+        return connection, address
+
+    def process_request(self, request, client_address):
+        if not self.request_slots.acquire(blocking=False):
+            try:
+                # Drain a normal request header before closing, with a small bound on time and bytes.
+                request.settimeout(0.2)
+                request.recv(4096)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 5\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.request_slots.release()
+
+
+def _accept_public_request(address):
+    global _request_minute
+    minute = int(time.monotonic() // 60)
+    with _limits_lock:
+        if minute != _request_minute:
+            _request_counts.clear()
+            _request_minute = minute
+        if address not in _request_counts and len(_request_counts) >= 1000:
+            return False
+        count = _request_counts.get(address, 0)
+        if count >= RATE_LIMIT_PER_MIN:
+            return False
+        _request_counts[address] = count + 1
+        return True
+
+
+def _charge_youtube_request(endpoint):
+    global _quota_day, _quota_used
+    day = int(time.time() // 86400)
+    cost = 100 if endpoint == "search" else 1
+    with _limits_lock:
+        if day != _quota_day:
+            _quota_used = 0
+            _quota_day = day
+        if _quota_used + cost > YOUTUBE_DAILY_BUDGET:
+            return False
+        _quota_used += cost
+        return True
 
 
 def video_key(url):
@@ -98,6 +177,8 @@ def active_cookies_info():
     """Return (path, source_label) for runtime cookies. Reads YTDLP_COOKIES_FILE dynamically."""
     env_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
     env_ok = bool(env_path and os.path.isfile(env_path) and os.path.getsize(env_path) > 10)
+    if not ENABLE_RUNTIME_SETTINGS:
+        return (env_path, "env-secret") if env_ok else ("", "none")
     if not env_ok and ENV_COOKIES_TEXT and not os.path.isfile(RUNTIME_COOKIES_FILE):
         try:
             os.makedirs(CACHE_DIR, exist_ok=True)
@@ -127,7 +208,7 @@ def active_proxy_info():
     """Return (proxy_url, source_label). Reads YTDLP_PROXY env and runtime proxy file."""
     env_px = os.environ.get("YTDLP_PROXY", "").strip()
     rt_px = ""
-    if os.path.isfile(RUNTIME_PROXY_FILE):
+    if ENABLE_RUNTIME_SETTINGS and os.path.isfile(RUNTIME_PROXY_FILE):
         try:
             with open(RUNTIME_PROXY_FILE, "r", encoding="utf-8") as pf:
                 rt_px = pf.read().strip()
@@ -566,29 +647,11 @@ def ensure_warp_proxy():
             return warp_alive()
         try:
             os.makedirs(WARP_DIR, exist_ok=True)
-            wgcf_bin = os.path.join(WARP_DIR, "wgcf")
-            wp_bin = os.path.join(WARP_DIR, "wireproxy")
-            if not os.path.isfile(wgcf_bin):
-                u = "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64"
-                with urlopen(Request(u, headers={"User-Agent": BROWSER_UA}), timeout=30) as r, open(wgcf_bin + ".tmp", "wb") as f:
-                    shutil.copyfileobj(r, f)
-                os.chmod(wgcf_bin + ".tmp", 0o755)
-                os.replace(wgcf_bin + ".tmp", wgcf_bin)
-            if not os.path.isfile(wp_bin):
-                u2 = "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz"
-                tgz = os.path.join(WARP_DIR, "wireproxy.tgz")
-                with urlopen(Request(u2, headers={"User-Agent": BROWSER_UA}), timeout=30) as r, open(tgz, "wb") as f:
-                    shutil.copyfileobj(r, f)
-                with tarfile.open(tgz, "r:gz") as tf:
-                    for m in tf.getmembers():
-                        if m.isfile() and os.path.basename(m.name) == "wireproxy":
-                            src = tf.extractfile(m)
-                            if src:
-                                with src, open(wp_bin + ".tmp", "wb") as dst:
-                                    shutil.copyfileobj(src, dst)
-                                os.chmod(wp_bin + ".tmp", 0o755)
-                                os.replace(wp_bin + ".tmp", wp_bin)
-                            break
+            wgcf_bin = shutil.which("wgcf")
+            wp_bin = shutil.which("wireproxy")
+            if not wgcf_bin or not wp_bin:
+                WARP_LAST_ERR = "Configure YTDLP_PROXY or install verified wgcf and wireproxy binaries"
+                return False
             prof = os.path.join(WARP_DIR, "wgcf-profile.conf")
             if not os.path.isfile(prof):
                 r1 = subprocess.run([wgcf_bin, "register", "--accept-tos"], cwd=WARP_DIR, capture_output=True, text=True, timeout=25)
@@ -770,10 +833,10 @@ def fetch(url, quality):
                     LAST_DOWNLOAD_STATUS = "OK"
                     return out, None
             cmd = [
-                "yt-dlp", "-4", "--no-playlist", "--no-warnings",
+                "yt-dlp", "-4", "--ignore-config", "--no-playlist", "--no-warnings",
                 "--socket-timeout", "10",
                 "--retries", "2",
-                "-f", fmt, "--merge-output-format", "mp4",
+                "--max-filesize", str(MAX_OUTPUT_BYTES), "-f", fmt, "--merge-output-format", "mp4",
                 "-o", os.path.join(CACHE_DIR, f"{key}.%(ext)s"),
             ]
             if is_yt and has_node:
@@ -807,7 +870,7 @@ def fetch(url, quality):
             last_err = (err[-1] if err else "extractor failed")[:200]
             if not is_yt:
                 break
-        if is_yt and _try_mirror_download(_extract_yt_id(url), out):
+        if ENABLE_MIRRORS and is_yt and _try_mirror_download(_extract_yt_id(url), out):
             prune_cache()
             LAST_DOWNLOAD_STATUS = "OK"
             return out, None
@@ -828,7 +891,7 @@ RUNTIME_AI_KEYS_FILE = os.path.join(CACHE_DIR, "ai_keys.json")
 
 
 def _load_runtime_ai_keys():
-    if not os.path.isfile(RUNTIME_AI_KEYS_FILE):
+    if not ENABLE_RUNTIME_SETTINGS or not os.path.isfile(RUNTIME_AI_KEYS_FILE):
         return {}
     try:
         with open(RUNTIME_AI_KEYS_FILE, "r", encoding="utf-8") as f:
@@ -867,7 +930,7 @@ def _probe_video_size(path):
     if not ffmpeg or not os.path.isfile(path):
         return 1920, 1080
     try:
-        r = subprocess.run([ffmpeg, "-i", path], capture_output=True, text=True, timeout=8)
+        r = subprocess.run([ffmpeg, "-protocol_whitelist", "file", "-i", path], capture_output=True, text=True, timeout=8)
         for ln in (r.stderr or "").splitlines():
             if "Video:" in ln:
                 m = re.search(r"\b(\d{2,5})x(\d{2,5})\b", ln)
@@ -926,7 +989,9 @@ def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not os.path.isfile(src_path):
         return None, "ffmpeg unavailable"
-    dur = max(1.0, float(end) - float(start))
+    dur = float(end) - float(start)
+    if not 0 < dur <= MAX_CLIP_SECONDS:
+        return None, "clip exceeds the duration limit"
     ckey = hashlib.sha256(f"fullhd-v1|{src_path}|{start:.2f}|{end:.2f}|{ratio}|{fx:.3f}".encode()).hexdigest()[:16]
     out_path = os.path.join(CACHE_DIR, f"{ckey}.mp4")
     if os.path.exists(out_path) and os.path.getsize(out_path) > 30_000:
@@ -943,17 +1008,17 @@ def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5):
         tmp = out_path + ".trim.tmp.mp4"
         cmd = [
             ffmpeg, "-y", "-v", "error",
-            "-ss", f"{pre_seek:.3f}", "-i", src_path,
+            "-ss", f"{pre_seek:.3f}", "-protocol_whitelist", "file", "-i", src_path,
             "-ss", f"{fine_seek:.3f}", "-t", f"{dur:.3f}",
             "-vf", vf,
             "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k",
-            "-movflags", "+faststart",
+            "-fs", str(MAX_OUTPUT_BYTES), "-movflags", "+faststart",
             tmp,
         ]
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-            if res.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 20_000:
+            if res.returncode == 0 and os.path.exists(tmp) and 20_000 < os.path.getsize(tmp) < MAX_OUTPUT_BYTES:
                 os.replace(tmp, out_path)
                 prune_cache()
                 return out_path, None
@@ -974,7 +1039,7 @@ def _analyze_audio_rms(src_path):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not os.path.isfile(src_path):
         return None
-    cmd = [ffmpeg, "-v", "error", "-ss", "0", "-t", "1800", "-i", src_path, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+    cmd = [ffmpeg, "-v", "error", "-ss", "0", "-t", "1800", "-protocol_whitelist", "file", "-i", src_path, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
     try:
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45)
         raw = res.stdout or b""
@@ -1159,7 +1224,7 @@ def _transcribe_with_whisper_if_available(src_path):
         try:
             with tempfile.TemporaryDirectory() as tmpd:
                 mp3 = os.path.join(tmpd, "audio.mp3")
-                subprocess.run([ffmpeg, "-y", "-v", "error", "-t", "1800", "-i", src_path, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", mp3], capture_output=True, timeout=60)
+                subprocess.run([ffmpeg, "-y", "-v", "error", "-t", "1800", "-protocol_whitelist", "file", "-i", src_path, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", mp3], capture_output=True, timeout=60)
                 if os.path.isfile(mp3) and os.path.getsize(mp3) < 24 * 1024 * 1024:
                     with open(mp3, "rb") as mf:
                         audio_bytes = mf.read()
@@ -1444,46 +1509,62 @@ def _authorize_admin(headers):
     return False, "Server settings are read-only until CLIPSME_OWNER_TOKEN is configured."
 
 
-def _looks_like_video_file(path):
-    """Verify uploaded payload has a real video/container signature or probes cleanly."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(64)
-    except OSError:
-        return False
-    if len(head) < 12:
-        return False
-    if head[4:8] == b"ftyp" or head[:4] in (b"\x1a\x45\xdf\xa3", b"RIFF", b"OggS", b"\x30\x26\xb2\x75"):
-        return True
-    if head[:3] == b"FLV" or (head[0] == 0x47 and len(head) >= 188):
-        return True
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg:
-        try:
-            r = subprocess.run([ffmpeg, "-v", "error", "-i", path], capture_output=True, text=True, timeout=6)
-            if "Video:" in (r.stderr or "") or "Audio:" in (r.stderr or ""):
-                return True
-        except Exception:
-            pass
-    return False
-
-
 def _valid_range(start, end):
     return all(re.fullmatch(r"\d+(?:\.\d+)?", x) and math.isfinite(float(x))
-               for x in (start, end)) and float(end) > float(start)
+               for x in (start, end)) and 0 < float(end) - float(start) <= MAX_CLIP_SECONDS
 
 
-def _safe_file_redirect(headers, name, trimmed_q=""):
-    return f"/file/{quote(name)}{trimmed_q}"
+def _file_signature(name, expires, trimmed):
+    return hmac.new(FILE_SIGNING_KEY, f"{name}:{expires}:{trimmed}".encode(), hashlib.sha256).hexdigest()
+
+
+def _file_redirect(name, trimmed):
+    expires = str(int(time.time()) + FILE_LINK_TTL_SECONDS)
+    params = {"expires": expires, "trimmed": trimmed, "signature": _file_signature(name, expires, trimmed)}
+    return f"/file/{quote(name)}?{urlencode(params)}"
+
+
+def _file_authorized(name, query):
+    expires = (query.get("expires") or [""])[0]
+    trimmed = (query.get("trimmed") or ["0"])[0]
+    signature = (query.get("signature") or [""])[0]
+    if not re.fullmatch(r"[0-9]{1,12}", expires) or trimmed not in ("0", "1") or not re.fullmatch(r"[0-9a-f]{64}", signature):
+        return False
+    now = int(time.time())
+    return now < int(expires) <= now + FILE_LINK_TTL_SECONDS and hmac.compare_digest(
+        signature, _file_signature(name, expires, trimmed)
+    )
 
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *a):
-        # Do not write full video links or query credentials to the access log.
-        sys.stderr.write("%s %s %s\n" % (self.command, self.path.partition("?")[0][:100], a[2] if len(a)>2 else "-"))
+    def _request_url(self):
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/v1/"):
+            return parsed._replace(path=parsed.path[3:])
+        return parsed
+
+    def log_request(self, code="-", size="-"):
+        path = self._request_url().path
+        route = path if path in {"/health", "/readiness", "/yt-api", "/upload", "/clip", "/info", "/captions", "/download", "/analyze", "/cookies", "/proxy", "/ai-keys"} else "[file or other]"
+        method = self.command if self.command in {"GET", "POST", "DELETE", "OPTIONS", "HEAD"} else "[other]"
+        self.log_message("%s %s %s", method, route, code)
+
+    def log_error(self, _format, *args):
+        self.log_message("HTTP request rejected")
+
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
+
+    def _rate_allowed(self):
+        if _accept_public_request(self.client_address[0]):
+            return True
+        self._json(429, {"error": "rate limit exceeded"})
+        return False
 
     def _cors_origin(self):
-        path = urlparse(self.path).path
+        path = self._request_url().path
         if path in ("/cookies", "/proxy", "/ai-keys"):
             origin = str(self.headers.get("Origin") or "").strip()
             return origin if origin in ADMIN_ORIGINS else "https://ahmedfarazrajpoot.github.io"
@@ -1502,7 +1583,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_HEAD(self):
-        self.do_GET()
+        path = self._request_url().path
+        if path in ("/health", "/readiness") or path.startswith("/file/"):
+            return self.do_GET()
+        return self._json(405, {"error": "HEAD is available for health, readiness and file responses"})
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -1514,8 +1598,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        u = urlparse(self.path)
+        u = self._request_url()
         if u.path == "/analyze":
+            auth_ok, auth_err = _authorize_admin(self.headers)
+            if not auth_ok:
+                return self._json(403, {"error": auth_err})
+            if not self._rate_allowed():
+                return
             length = _safe_content_length(self.headers, 16384)
             if length is None:
                 return self._json(400, {"error": "invalid payload size"})
@@ -1526,50 +1615,23 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, dict):
                 return self._json(400, {"error": "invalid JSON body"})
             url_in = str(data.get("url") or "").strip()
-            if url_in and _source_host(url_in) not in ALLOWED_HOSTS:
-                return self._json(400, {"error": "host not allowed"})
+            if not url_in or _source_host(url_in) not in ALLOWED_HOSTS or data.get("file"):
+                return self._json(400, {"error": "a supported source URL is required"})
             min_len = _safe_float(data.get("min_len"), 60.0, 60.0, 600.0)
             max_len = _safe_float(data.get("max_len"), 72.0, min_len, 900.0)
             res, err = method1_analyze(
                 url=url_in,
-                file_name=str(data.get("file") or "").strip(),
                 min_len=min_len,
                 max_len=max_len,
                 count=_safe_int(data.get("count"), 10, 1, 24),
                 lang=re.sub(r"[^a-zA-Z0-9_-]", "", str(data.get("lang") or "en")) or "en",
             )
-            return self._json(200, res) if res else self._json(502, {"error": err or "analyze failed"})
+            return self._json(200, res) if res else self._json(502, {"error": "analysis failed"})
         if u.path == "/upload":
-            length = _safe_content_length(self.headers, 157286400)
-            if length is None:
-                return self._json(400, {"error": "invalid upload size (max 150MB)"})
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            hasher = hashlib.sha256()
-            remaining = length
-            fd, tmp_path = tempfile.mkstemp(prefix="up_", suffix=".tmp", dir=CACHE_DIR)
-            try:
-                with os.fdopen(fd, "wb") as wf:
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(65536, remaining))
-                        if not chunk:
-                            return self._json(400, {"error": "incomplete upload stream"})
-                        hasher.update(chunk)
-                        wf.write(chunk)
-                        remaining -= len(chunk)
-                if not _looks_like_video_file(tmp_path):
-                    return self._json(400, {"error": "valid video file required"})
-                key = hasher.hexdigest()[:16]
-                out = os.path.join(CACHE_DIR, f"{key}.mp4")
-                os.replace(tmp_path, out)
-                prune_cache()
-                return self._json(200, {"ok": True, "file": f"{key}.mp4", "bytes": length})
-            finally:
-                if os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
+            return self._json(403, {"error": "source uploads require the PC helper"})
         if u.path in ("/ai-keys", "/proxy", "/cookies"):
+            if not ENABLE_RUNTIME_SETTINGS:
+                return self._json(403, {"error": "manage settings through the deployment secret store"})
             auth_ok, auth_err = _authorize_admin(self.headers)
             if not auth_ok:
                 return self._json(403, {"error": auth_err})
@@ -1698,8 +1760,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "cookiesSaved": bool(cpath), "cookies_saved": bool(cpath), "cookiesSource": csrc})
 
     def do_DELETE(self):
-        u = urlparse(self.path)
+        u = self._request_url()
         if u.path in ("/ai-keys", "/proxy", "/cookies"):
+            if not ENABLE_RUNTIME_SETTINGS:
+                return self._json(403, {"error": "manage settings through the deployment secret store"})
             auth_ok, auth_err = _authorize_admin(self.headers)
             if not auth_ok:
                 return self._json(403, {"error": auth_err})
@@ -1747,6 +1811,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": {"message": "invalid YouTube endpoint"}})
         if not YOUTUBE_API_KEY:
             return self._json(503, {"error": {"message": "API key not connected on server", "errors": [{"reason": "serverKeyMissing"}]}})
+        if not _charge_youtube_request(endpoint):
+            return self._json(429, {"error": {"message": "daily YouTube request budget reached"}})
         fwd = []
         for k, vals in q.items():
             if k in ("endpoint", "key"):
@@ -1775,7 +1841,12 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
 
     def do_GET(self):
-        u = urlparse(self.path)
+        u = self._request_url()
+        if u.path in ("/yt-api", "/info", "/captions", "/download") and not self._rate_allowed():
+            return
+        if u.path == "/readiness":
+            ready = bool(shutil.which("ffmpeg") and (shutil.which("yt-dlp") or _has_mod("yt_dlp")))
+            return self._json(200 if ready else 503, {"ok": ready})
         if u.path == "/health":
             cpath, csrc = active_cookies_info()
             saved = bool(cpath)
@@ -1811,7 +1882,7 @@ class Handler(BaseHTTPRequestHandler):
                 "lastItReason": "Unavailable" if LAST_IT_REASON else "",
                 "ytdlpVersion": YTDLP_VERSION,
                 "ownerTokenRequired": True,
-                "adminConfigured": bool(os.environ.get("CLIPSME_OWNER_TOKEN", "").strip()),
+                "adminConfigured": ENABLE_RUNTIME_SETTINGS and bool(os.environ.get("CLIPSME_OWNER_TOKEN", "").strip()),
                 "lastDownload": LAST_DOWNLOAD_STATUS,
             })
         if u.path == "/yt-api":
@@ -1840,45 +1911,27 @@ class Handler(BaseHTTPRequestHandler):
             _, lines = _fetch_yt_info_and_captions(yt_id, lang)
             return self._json(200, {"lang": lang, "lines": [{"t": x["t"], "text": x["text"]} for x in lines]}) if lines else self._json(404, {"error": "no captions found", "lines": []})
         if u.path == "/analyze":
+            auth_ok, auth_err = _authorize_admin(self.headers)
+            if not auth_ok:
+                return self._json(403, {"error": auth_err})
+            if not self._rate_allowed():
+                return
             q = parse_qs(u.query)
             url_in = (q.get("url") or [""])[0].strip()
-            if url_in and _source_host(url_in) not in ALLOWED_HOSTS:
-                return self._json(400, {"error": "host not allowed"})
+            if not url_in or _source_host(url_in) not in ALLOWED_HOSTS or q.get("file"):
+                return self._json(400, {"error": "a supported source URL is required"})
             min_len = _safe_float((q.get("min_len") or ["60"])[0], 60.0, 60.0, 600.0)
             max_len = _safe_float((q.get("max_len") or ["72"])[0], 72.0, min_len, 900.0)
             res, err = method1_analyze(
                 url=url_in,
-                file_name=(q.get("file") or [""])[0].strip(),
                 min_len=min_len,
                 max_len=max_len,
                 count=_safe_int((q.get("count") or ["10"])[0], 10, 1, 24),
                 lang=re.sub(r"[^a-zA-Z0-9_-]", "", (q.get("lang") or ["en"])[0]) or "en",
             )
-            return self._json(200, res) if res else self._json(502, {"error": err or "analyze failed"})
+            return self._json(200, res) if res else self._json(502, {"error": "analysis failed"})
         if u.path == "/clip":
-            q = parse_qs(u.query)
-            fname = (q.get("file") or [""])[0].strip()
-            if not re.fullmatch(r"[0-9a-f]{16}\.mp4", fname):
-                return self._json(400, {"error": "invalid file id"})
-            src_path = os.path.join(CACHE_DIR, fname)
-            if not os.path.isfile(src_path):
-                return self._json(404, {"error": "uploaded file not found — upload again"})
-            start_s, end_s = (q.get("start") or [""])[0], (q.get("end") or [""])[0]
-            ratio = (q.get("ratio") or ["9:16"])[0]
-            fx_s = (q.get("fx") or ["0.5"])[0]
-            if not _valid_range(start_s, end_s):
-                return self._json(400, {"error": "valid start and end seconds required"})
-            clip_path, cerr = trim_and_crop_clip(src_path, float(start_s), float(end_s), ratio, float(fx_s) if re.fullmatch(r"0(\.\d+)?|1(\.0+)?", fx_s) else 0.5)
-            if not clip_path:
-                return self._json(502, {"error": cerr or "clip trim failed"})
-            name = os.path.basename(clip_path)
-            self.send_response(302)
-            self.send_header("Location", _safe_file_redirect(self.headers, name, "?trimmed=1"))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
+            return self._json(403, {"error": "source clipping requires the PC helper"})
         if u.path == "/download":
             q = parse_qs(u.query, keep_blank_values=True)
             url = (q.get("url") or [""])[0].strip()
@@ -1899,20 +1952,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(502, {"code": "youtube_bot_check", "error": err})
                 if _region_unavailable(err):
                     return self._json(403, {"code": "youtube_region_unavailable", "error": "Video unavailable in this region"})
-                return self._json(502, {"error": err or "no route answered"})
-            trimmed_q = ""
+                return self._json(502, {"error": "platform media download failed"})
+            trimmed = "0"
             ratio = (q.get("ratio") or ["9:16"])[0].strip()
             fx_s = (q.get("fx") or ["0.5"])[0].strip()
             if start_s:
                 fx_v = float(fx_s) if re.fullmatch(r"0(\.\d+)?|1(\.0+)?", fx_s) else 0.5
                 t_path, err = trim_and_crop_clip(path, float(start_s), float(end_s), ratio, fx_v)
                 if not t_path:
-                    return self._json(502, {"error": err or "Full HD clip encoding failed"})
+                    return self._json(502, {"error": "Full HD clip encoding failed"})
                 path = t_path
-                trimmed_q = "?trimmed=1"
+                trimmed = "1"
             name = os.path.basename(path)
             self.send_response(302)
-            self.send_header("Location", _safe_file_redirect(self.headers, name, trimmed_q))
+            self.send_header("Location", _file_redirect(name, trimmed))
+            self.send_header("Cache-Control", "private, no-store")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
             self.send_header("Content-Length", "0")
@@ -1920,18 +1974,23 @@ class Handler(BaseHTTPRequestHandler):
             return
         m = re.fullmatch(r"/file/([0-9a-f]{16}\.mp4)", u.path)
         if m:
+            q = parse_qs(u.query)
+            if not _file_authorized(m.group(1), q):
+                return self._json(404, {"error": "file not found"})
             path = os.path.join(CACHE_DIR, m.group(1))
             if not os.path.exists(path):
                 return self._json(404, {"error": "file not found"})
-            q = parse_qs(u.query)
             is_trim = (q.get("trimmed") or ["0"])[0] == "1"
             dl_name = "clipsme-clip.mp4" if is_trim else m.group(1)
             size = os.path.getsize(path)
+            if size >= MAX_OUTPUT_BYTES:
+                return self._json(413, {"error": "media exceeds the output limit"})
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
             self.send_header("Content-Length", str(size))
             self.send_header("Content-Disposition",
                              f'attachment; filename="{dl_name}"')
+            self.send_header("Cache-Control", "private, no-store")
             self.send_header("X-ClipsMe-Trimmed", "1" if is_trim else "0")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
@@ -1947,4 +2006,4 @@ if __name__ == "__main__":
     pot_ok = ensure_pot_server()
     threading.Thread(target=ensure_warp_proxy, daemon=True).start()
     print(f"clipsme extractor listening on :{PORT} (cache {CACHE_DIR}, pot={pot_ok})", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    ExtractorHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

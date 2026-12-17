@@ -1,0 +1,29 @@
+name: Verify ClipsMe extractor
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: python3 -B -m unittest discover -v
+      - run: docker compose up --build --detach --wait --wait-timeout 90
+      - run: curl --fail http://127.0.0.1:8080/v1/readiness
+      - name: Stop test service
+        if: always()
+        run: docker compose down
+      - name: Package the committed extractor
+        if: startsWith(github.ref, 'refs/tags/')
+        run: git archive --format=zip --output=clipsme-extractor.zip HEAD server.py Dockerfile docker-compose.yml clipsme-worker-with-upstream.js README.md .env.example
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: clipsme-extractor
+          path: clipsme-extractor.zip
+          if-no-files-found: error

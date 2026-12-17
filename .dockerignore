@@ -1,0 +1,7 @@
+.git
+cache/
+__pycache__/
+.env
+.env.*
+cookies.txt
+yt_cookies.txt
