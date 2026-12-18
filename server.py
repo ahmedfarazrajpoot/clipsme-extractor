@@ -1172,7 +1172,9 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
             cmd += ["--js-runtimes", "node"]
         ck = active_cookies_file()
         if ck:
-            cmd += ["--cookies", ck]
+            jar = os.path.join(tempfile.gettempdir(), "clipsme_cookies.txt")
+            shutil.copyfile(ck, jar)
+            cmd += ["--cookies", jar]
         cmd.append(f"https://www.youtube.com/watch?v={yt_id}")
         run = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         if run.returncode == 0 and run.stdout.strip():
