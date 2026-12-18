@@ -174,6 +174,8 @@ class DownloadTest(unittest.TestCase):
                 return self._b
         fake_opener = type("O", (), {"open": lambda self, *a, **kw: FakeResp(next_payload)})()
         with patch.object(server.subprocess, "run", side_effect=subprocess.SubprocessError("blocked")), \
+             patch.object(server, "_YT_META_CACHE", {}), \
+             patch.object(server, "_fetch_yt_info_and_captions", return_value=(None, [])), \
              patch.object(server, "_it_opener", return_value=fake_opener), \
              patch.object(server, "_yt_data_api_info", return_value={"duration": 120, "title": "T"}):
             res = server._replay_info("abcdefghijk")

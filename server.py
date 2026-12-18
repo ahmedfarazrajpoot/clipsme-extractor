@@ -317,7 +317,11 @@ _IT_CLIENTS = [
 def _it_opener(proxy_url=""):
     if proxy_url and proxy_url.lower().startswith(("http://", "https://")):
         return build_opener(ProxyHandler({"http": proxy_url, "https": proxy_url}))
-    return build_opener(HTTPHandler(), HTTPSHandler())
+    return None
+
+
+def _http_open(opener, req, timeout=10):
+    return opener.open(req, timeout=timeout) if opener is not None else urlopen(req, timeout=timeout)
 
 
 def _it_visitor_data(opener):
@@ -333,7 +337,7 @@ def _it_visitor_data(opener):
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        html = opener.open(req, timeout=4).read(500_000).decode("utf-8", "ignore")
+        html = _http_open(opener, req, timeout=4).read(500_000).decode("utf-8", "ignore")
         m = re.search(r'"visitorData"\s*:\s*"([^"]+)"', html)
         if m:
             _IT_VISITOR_VAL = unquote(m.group(1))
@@ -381,7 +385,7 @@ def _it_stream_save(opener, stream_url, ua, out_path):
     req = Request(stream_url, headers={"User-Agent": ua, "Origin": "https://www.youtube.com", "Referer": "https://www.youtube.com/"})
     started = time.monotonic()
     total = 0
-    with opener.open(req, timeout=15) as resp, open(out_path, "wb") as wf:
+    with _http_open(opener, req, timeout=15) as resp, open(out_path, "wb") as wf:
         while True:
             chunk = resp.read(65536)
             if not chunk:
@@ -391,7 +395,7 @@ def _it_stream_save(opener, stream_url, ua, out_path):
                 return False
             wf.write(chunk)
             elapsed = time.monotonic() - started
-            if elapsed > 45 or (elapsed >= 8 and total < 1_600_000):
+            if elapsed > 35 or (elapsed >= 4 and total < 1_000_000):
                 return False
     return os.path.exists(out_path) and os.path.getsize(out_path) > 50_000
 
@@ -452,7 +456,7 @@ def _try_innertube_2amb(yt_id, quality, out_path, cookies_path="", proxy_url="")
         try:
             api_url = f"https://www.youtube.com/youtubei/v1/player?key={cl['apiKey']}&prettyPrint=false"
             req = Request(api_url, data=json.dumps(body).encode(), headers=hdrs)
-            data = json.loads(opener.open(req, timeout=12).read().decode("utf-8", "ignore"))
+            data = json.loads(_http_open(opener, req, timeout=12).read().decode("utf-8", "ignore"))
         except Exception as exc:
             last_reason = str(exc)[:120]
             continue
@@ -852,7 +856,7 @@ def fetch(url, quality):
                 "yt-dlp", "-4", "--ignore-config", "--no-playlist", "--no-warnings",
                 "--socket-timeout", "10",
                 "--retries", "2",
-                "--concurrent-fragments", "4",
+                "--concurrent-fragments", "8",
                 "--max-filesize", str(MAX_OUTPUT_BYTES), "-f", fmt, "--merge-output-format", "mp4",
                 "-o", os.path.join(CACHE_DIR, f"{key}.%(ext)s"),
             ]
@@ -1098,8 +1102,8 @@ def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5, crop_mode="",
     if not 0 < dur <= MAX_CLIP_SECONDS:
         return None, "clip exceeds the duration limit"
     if ratio == "9:16" and crop_mode == "face" and abs(float(fx) - 0.5) < 0.02 and _has_mod("cv2"):
-        step = dur / 6.0
-        samples = [float(start) + step * i for i in range(1, 6)]
+        step = dur / 4.0
+        samples = [float(start) + step * i for i in range(1, 4)]
         detected = sorted(x for x in _opencv_face_focus_batch(src_path, samples) if x is not None)
         if detected:
             fx = detected[len(detected) // 2]
@@ -1131,7 +1135,7 @@ def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5, crop_mode="",
                 "-ss", f"{pre_seek:.3f}", "-protocol_whitelist", "file", "-i", src_path,
                 "-ss", f"{fine_seek:.3f}", "-t", f"{dur:.3f}",
                 "-vf", vf,
-                "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-threads", "2" if os.environ.get("RENDER") else "0", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "128k",
                 "-fs", str(MAX_OUTPUT_BYTES), "-movflags", "+faststart",
                 tmp,
@@ -1249,7 +1253,7 @@ def _fetch_caption_url(opener, base_url, ua, cookie_hdr=""):
         urls.append(base_url + ("&" if "?" in base_url else "?") + "fmt=json3")
     for u in urls:
         try:
-            raw = opener.open(Request(u, headers=hdrs), timeout=8).read(2_000_000).decode("utf-8", "ignore")
+            raw = _http_open(opener, Request(u, headers=hdrs), timeout=8).read(2_000_000).decode("utf-8", "ignore")
             lines = _parse_caption_payload(raw)
             if lines:
                 return lines
@@ -1297,11 +1301,32 @@ def _ytdlp_caption_lines(opener, d, lang="en", orig_lang="", cookie_hdr=""):
     return []
 
 
+_YT_META_CACHE = {}
+_YT_META_LOCK = threading.Lock()
+_YT_META_TTL = 300
+
+
+def _meta_cache_get(key):
+    with _YT_META_LOCK:
+        entry = _YT_META_CACHE.get(key)
+        if entry and time.monotonic() - entry[0] < _YT_META_TTL:
+            return entry[1]
+        _YT_META_CACHE.pop(key, None)
+    return None
+
+
+def _meta_cache_set(key, val):
+    with _YT_META_LOCK:
+        if len(_YT_META_CACHE) >= 64:
+            oldest = next(iter(_YT_META_CACHE))
+            _YT_META_CACHE.pop(oldest, None)
+        _YT_META_CACHE[key] = (time.monotonic(), val)
+
+
 def _fetch_yt_next_heatmap(yt_id, opener=None, cookie_hdr=""):
     """Fetch public Most Replayed heatmap + basic metadata via youtubei/v1/next."""
     if not yt_id:
         return None
-    opener = opener or _it_opener(active_proxy_url())
     body = {
         "videoId": yt_id,
         "context": {"client": {"clientName": "WEB", "clientVersion": "2.20260508.01.0", "hl": "en"}},
@@ -1313,11 +1338,10 @@ def _fetch_yt_next_heatmap(yt_id, opener=None, cookie_hdr=""):
         "Referer": f"https://www.youtube.com/watch?v={yt_id}",
         "Cookie": cookie_hdr or _IT_CONSENT_COOKIE,
     }
+    req = Request("https://www.youtube.com/youtubei/v1/next?prettyPrint=false", data=json.dumps(body).encode(), headers=hdrs)
     try:
-        raw = opener.open(
-            Request("https://www.youtube.com/youtubei/v1/next?prettyPrint=false", data=json.dumps(body).encode(), headers=hdrs),
-            timeout=10,
-        ).read(4_000_000).decode("utf-8", "ignore")
+        resp = opener.open(req, timeout=8) if opener is not None else urlopen(req, timeout=8)
+        raw = resp.read(4_000_000).decode("utf-8", "ignore")
     except Exception:
         return None
     markers = re.findall(r'"startMillis":"(\d+)","durationMillis":"(\d+)","intensityScoreNormalized":([0-9.eE+-]+)', raw)
@@ -1393,7 +1417,7 @@ def _yt_watch_info_and_captions(opener, yt_id, lang="en", cookie_hdr=""):
         "Cookie": cookie_hdr or _IT_CONSENT_COOKIE,
     }
     try:
-        html = opener.open(Request(f"https://www.youtube.com/watch?v={yt_id}", headers=hdrs), timeout=10).read(3_000_000).decode("utf-8", "ignore")
+        html = _http_open(opener, Request(f"https://www.youtube.com/watch?v={yt_id}", headers=hdrs), timeout=10).read(3_000_000).decode("utf-8", "ignore")
     except Exception:
         return None, []
     m = re.search(r"ytInitialPlayerResponse\s*=\s*\{", html)
@@ -1425,16 +1449,49 @@ def _yt_watch_info_and_captions(opener, yt_id, lang="en", cookie_hdr=""):
 
 
 def _replay_info(yt_id):
-    """Fetch the public replay curve without downloading the media."""
+    """Fetch the public replay curve + info/captions fast in parallel before yt-dlp fallback."""
+    cached = _meta_cache_get(("replay", yt_id))
+    if cached is not None:
+        return cached
+    px = active_proxy_url()
+    ck = active_cookies_file()
+    cookie_hdr = _netscape_cookie_header(ck) if ck else ""
+    next_box = [None]
+    info_box = [(None, [])]
+    def run_next():
+        next_box[0] = _fetch_yt_next_heatmap(yt_id, _it_opener(px) if px else None, cookie_hdr)
+    def run_info():
+        info_box[0] = _fetch_yt_info_and_captions(yt_id)
+    t1 = threading.Thread(target=run_next, daemon=True)
+    t2 = threading.Thread(target=run_info, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join(timeout=9)
+    t2.join(timeout=max(0.5, 9))
+    next_info = next_box[0]
+    info_val, lines_val = info_box[0]
+    if next_info and next_info.get("heatmap"):
+        if info_val:
+            for k in ("duration", "lengthSeconds", "title", "uploader", "view_count", "language"):
+                if info_val.get(k):
+                    next_info[k] = info_val[k]
+        else:
+            api_info = _yt_data_api_info(yt_id)
+            if api_info:
+                for k in ("duration", "lengthSeconds", "title", "uploader", "view_count", "language"):
+                    if api_info.get(k):
+                        next_info[k] = api_info[k]
+        if lines_val:
+            next_info["lines"] = lines_val
+        _meta_cache_set(("replay", yt_id), next_info)
+        return next_info
     ensure_pot_server()
     cmd = ["yt-dlp", "--ignore-config", "--no-warnings", "--no-playlist",
            "--skip-download", "--ignore-no-formats-error", "--dump-single-json"]
     if shutil.which("node"):
         cmd.extend(["--js-runtimes", "node"])
-    px = active_proxy_url()
     if px:
         cmd.extend(["--proxy", px])
-    ck = active_cookies_file()
     try:
         with tempfile.TemporaryDirectory() as work:
             run_cmd = list(cmd)
@@ -1453,19 +1510,24 @@ def _replay_info(yt_id):
             result["lengthSeconds"] = data["duration"]
             result["sourceHeight"] = max((f.get("height") or 0 for f in data.get("formats") or []
                                           if f.get("vcodec") != "none"), default=0)
+            if lines_val:
+                result["lines"] = lines_val
+            _meta_cache_set(("replay", yt_id), result)
             return result
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     opener = _it_opener(px)
-    cookie_hdr = _netscape_cookie_header(ck) if ck else ""
-    next_info = _fetch_yt_next_heatmap(yt_id, opener, cookie_hdr)
-    if next_info:
-        api_info = _yt_data_api_info(yt_id)
+    next_info2 = _fetch_yt_next_heatmap(yt_id, opener, cookie_hdr)
+    if next_info2:
+        api_info = info_val or _yt_data_api_info(yt_id)
         if api_info:
             for k in ("duration", "lengthSeconds", "title", "uploader", "view_count", "language"):
                 if api_info.get(k):
-                    next_info[k] = api_info[k]
-        return next_info
+                    next_info2[k] = api_info[k]
+        if lines_val:
+            next_info2["lines"] = lines_val
+        _meta_cache_set(("replay", yt_id), next_info2)
+        return next_info2
     return None
 
 
@@ -1473,6 +1535,15 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
     """Fetch YouTube metadata + timedtext captions via InnerTube, watch page, yt-dlp, or API."""
     if not yt_id:
         return None, []
+    cached = _meta_cache_get(("info", yt_id, lang))
+    if cached is not None:
+        return cached
+    def _ret(inf, lns):
+        if inf and lns:
+            _meta_cache_set(("info", yt_id, lang), (inf, lns))
+            if inf.get("language"):
+                _meta_cache_set(("info", yt_id, inf["language"]), (inf, lns))
+        return inf, lns
     proxy_url = active_proxy_url()
     ck = active_cookies_file()
     cookie_hdr = _netscape_cookie_header(ck) if ck else ""
@@ -1507,7 +1578,7 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
                     hdrs["X-Goog-AuthUser"] = "0"
             try:
                 api_url = f"https://www.youtube.com/youtubei/v1/player?key={cl['apiKey']}&prettyPrint=false"
-                data = json.loads(opener.open(Request(api_url, data=json.dumps(body).encode(), headers=hdrs), timeout=8).read().decode("utf-8", "ignore"))
+                data = json.loads(_http_open(opener, Request(api_url, data=json.dumps(body).encode(), headers=hdrs), timeout=8).read().decode("utf-8", "ignore"))
             except Exception:
                 continue
             vd = data.get("videoDetails") or {}
@@ -1528,13 +1599,13 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
                 info["language"] = pick.get("languageCode") or ""
             lines = _fetch_caption_url(opener, pick.get("baseUrl") if pick else "", cl["userAgent"], cookie_hdr if is_web else "")
             if lines:
-                return info, lines
+                return _ret(info, lines)
             best_info = best_info or info
     w_info, w_lines = _yt_watch_info_and_captions(openers[0], yt_id, lang, cookie_hdr)
     if w_info:
         best_info = best_info or w_info
         if w_lines:
-            return w_info, w_lines
+            return _ret(w_info, w_lines)
     # Fallback: yt-dlp with cookies + PO-token provider (+ --ignore-no-formats-error so metadata & captions survive format blocks)
     try:
         ensure_pot_server()
@@ -1570,7 +1641,7 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
                     y_info["heatmap"] = d["heatmap"]
                 y_lines = _ytdlp_caption_lines(openers[0], d, lang, orig_lang, cookie_hdr)
                 if y_lines or y_info.get("heatmap"):
-                    return y_info, y_lines
+                    return _ret(y_info, y_lines)
                 best_info = best_info or y_info
         else:
             print("info yt-dlp fallback failed:", (run.stderr or "")[-300:], flush=True)
