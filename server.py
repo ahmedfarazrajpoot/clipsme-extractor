@@ -1186,7 +1186,7 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
         print("info yt-dlp fallback failed:", (run.stderr or "")[-300:], flush=True)
     except Exception as exc:
         print("info yt-dlp fallback error:", exc, flush=True)
-            return None, []
+                 return None, []
 
 
 _SF_VIRAL_WORDS = ("no way", "wait", "what", "crazy", "insane", "oh my god", "unbelievable", "shocking", "finally", "secret", "never", "mistake", "truth", "actually", "stop")
