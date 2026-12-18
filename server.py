@@ -1001,7 +1001,95 @@ def _clip_filter(vw, vh, ratio="9:16", fx=0.5):
     return vf + ",setsar=1"
 
 
-def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5):
+def _ass_time(sec):
+    sec = max(0.0, float(sec))
+    cs = int(round(sec * 100.0))
+    h, rem = divmod(cs, 360000)
+    m, rem = divmod(rem, 6000)
+    s, c = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{c:02d}"
+
+
+def _wrap_ass_text(text, max_chars=26, upper=False):
+    txt = re.sub(r"\s+", " ", str(text or "")).strip()
+    if upper:
+        txt = txt.upper()
+    txt = txt.replace("\\", "/").replace("{", "(").replace("}", ")")
+    words = txt.split(" ")
+    lines, cur = [], ""
+    for w in words:
+        cand = f"{cur} {w}".strip()
+        if cur and len(cand) > max_chars:
+            lines.append(cur)
+            cur = w
+            if len(lines) >= 2:
+                break
+        else:
+            cur = cand
+    if cur and len(lines) < 3:
+        lines.append(cur)
+    return r"\N".join(lines[:3])
+
+
+def _write_ass_subtitles(cues, start, end, out_ass_path, style="gold", pos="bottom", size="md"):
+    dur = max(0.1, float(end) - float(start))
+    fs = 52 if size == "sm" else 78 if size == "lg" else 64
+    align = 8 if pos == "top" else 5 if pos == "middle" else 2
+    mv = 0 if pos == "middle" else (180 if pos == "top" else 220)
+    primary = "&H00FFFFFF" if style in ("clean", "boxed") else "&H007AD4F0"
+    border_style = 1 if style in ("clean", "neon") else 3
+    outline = 4 if style == "clean" else 8
+    shadow = 3 if style in ("clean", "viral") else 0
+    upper = style == "viral"
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1080\n"
+        "PlayResY: 1920\n"
+        "WrapStyle: 0\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,DejaVu Sans,{fs},{primary},&H000000FF,&H00000000,&HC8000000,"
+        f"-1,0,0,0,100,100,0,0,{border_style},{outline},{shadow},{align},60,60,{mv},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    events = []
+    for cue in cues or []:
+        t0 = float(cue.get("t", 0)) - float(start)
+        t1 = float(cue.get("end", cue.get("t", 0) + 3.0)) - float(start)
+        cs = max(0.0, t0)
+        ce = min(dur, max(cs + 0.3, t1))
+        if ce <= 0.05 or cs >= dur:
+            continue
+        txt = _wrap_ass_text(cue.get("text", ""), max_chars=24 if size == "lg" else 28, upper=upper)
+        if txt:
+            events.append(f"Dialogue: 0,{_ass_time(cs)},{_ass_time(ce)},Default,,0,0,0,,{txt}\n")
+    if not events:
+        return False
+    with open(out_ass_path, "w", encoding="utf-8") as af:
+        af.write(header + "".join(events))
+    return True
+
+
+def _filter_cues_for_range(lines, start, end):
+    out = []
+    sorted_lines = sorted(
+        [l for l in (lines or []) if isinstance(l, dict) and str(l.get("text") or "").strip()],
+        key=lambda x: float(x.get("t", 0)),
+    )
+    for idx, l in enumerate(sorted_lines):
+        t0 = float(l.get("t", 0))
+        nxt = float(sorted_lines[idx + 1].get("t", 1e9)) if idx + 1 < len(sorted_lines) else 1e9
+        t1 = min(nxt, float(l.get("end") or (t0 + 4.5)))
+        if t1 > max(t0, start) and t0 < end:
+            out.append({"t": t0, "end": t1, "text": str(l["text"]).strip()})
+    return out
+
+
+def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5, crop_mode="", burn_cues=None, cap_style="gold", cap_pos="bottom", cap_size="md"):
     """ShortsFlow/ClippyMe Method 1 FFmpeg cut+crop using source-aware resolution."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not os.path.isfile(src_path):
@@ -1009,7 +1097,16 @@ def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5):
     dur = float(end) - float(start)
     if not 0 < dur <= MAX_CLIP_SECONDS:
         return None, "clip exceeds the duration limit"
-    ckey = hashlib.sha256(f"fullhd-v1|{src_path}|{start:.2f}|{end:.2f}|{ratio}|{fx:.3f}".encode()).hexdigest()[:16]
+    if ratio == "9:16" and crop_mode == "face" and abs(float(fx) - 0.5) < 0.02 and _has_mod("cv2"):
+        step = dur / 6.0
+        samples = [float(start) + step * i for i in range(1, 6)]
+        detected = sorted(x for x in _opencv_face_focus_batch(src_path, samples) if x is not None)
+        if detected:
+            fx = detected[len(detected) // 2]
+    cap_sig = ""
+    if burn_cues:
+        cap_sig = "|" + hashlib.sha256(json.dumps([cap_style, cap_pos, cap_size, burn_cues], sort_keys=True).encode()).hexdigest()[:12]
+    ckey = hashlib.sha256(f"fullhd-v1|{src_path}|{start:.2f}|{end:.2f}|{ratio}|{fx:.3f}{cap_sig}".encode()).hexdigest()[:16]
     out_path = os.path.join(CACHE_DIR, f"{ckey}.mp4")
     if os.path.exists(out_path) and os.path.getsize(out_path) > 30_000:
         return out_path, None
@@ -1023,31 +1120,37 @@ def trim_and_crop_clip(src_path, start, end, ratio="9:16", fx=0.5):
         pre_seek = max(0.0, float(start) - 1.5)
         fine_seek = max(0.0, float(start) - pre_seek)
         tmp = out_path + ".trim.tmp.mp4"
-        cmd = [
-            ffmpeg, "-y", "-v", "error",
-            "-ss", f"{pre_seek:.3f}", "-protocol_whitelist", "file", "-i", src_path,
-            "-ss", f"{fine_seek:.3f}", "-t", f"{dur:.3f}",
-            "-vf", vf,
-            "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k",
-            "-fs", str(MAX_OUTPUT_BYTES), "-movflags", "+faststart",
-            tmp,
-        ]
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-            if res.returncode == 0 and os.path.exists(tmp) and 20_000 < os.path.getsize(tmp) < MAX_OUTPUT_BYTES:
-                os.replace(tmp, out_path)
-                prune_cache()
-                return out_path, None
-            err = (res.stderr or "ffmpeg clip cut failed").strip()[:180]
-        except Exception as exc:
-            err = str(exc)[:180]
-        finally:
-            if os.path.exists(tmp):
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
+        with tempfile.TemporaryDirectory() as sub_dir:
+            if burn_cues and _write_ass_subtitles(burn_cues, start, end, os.path.join(sub_dir, "sub.ass"), cap_style, cap_pos, cap_size):
+                if vf.endswith(",setsar=1"):
+                    vf = vf[:-9] + ",ass=sub.ass,setsar=1"
+                else:
+                    vf += ",ass=sub.ass"
+            cmd = [
+                ffmpeg, "-y", "-v", "error",
+                "-ss", f"{pre_seek:.3f}", "-protocol_whitelist", "file", "-i", src_path,
+                "-ss", f"{fine_seek:.3f}", "-t", f"{dur:.3f}",
+                "-vf", vf,
+                "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                "-fs", str(MAX_OUTPUT_BYTES), "-movflags", "+faststart",
+                tmp,
+            ]
+            try:
+                res = subprocess.run(cmd, cwd=sub_dir, capture_output=True, text=True, timeout=180)
+                if res.returncode == 0 and os.path.exists(tmp) and 20_000 < os.path.getsize(tmp) < MAX_OUTPUT_BYTES:
+                    os.replace(tmp, out_path)
+                    prune_cache()
+                    return out_path, None
+                err = (res.stderr or "ffmpeg clip cut failed").strip()[:180]
+            except Exception as exc:
+                err = str(exc)[:180]
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
         return None, err
 
 
@@ -1830,25 +1933,29 @@ def _valid_range(start, end):
                for x in (start, end)) and 0 < float(end) - float(start) <= MAX_CLIP_SECONDS
 
 
-def _file_signature(name, expires, trimmed):
-    return hmac.new(FILE_SIGNING_KEY, f"{name}:{expires}:{trimmed}".encode(), hashlib.sha256).hexdigest()
+def _file_signature(name, expires, trimmed, burned="0"):
+    payload = f"{name}:{expires}:{trimmed}" + (f":{burned}" if burned == "1" else "")
+    return hmac.new(FILE_SIGNING_KEY, payload.encode(), hashlib.sha256).hexdigest()
 
 
-def _file_redirect(name, trimmed):
+def _file_redirect(name, trimmed, burned="0"):
     expires = str(int(time.time()) + FILE_LINK_TTL_SECONDS)
-    params = {"expires": expires, "trimmed": trimmed, "signature": _file_signature(name, expires, trimmed)}
+    params = {"expires": expires, "trimmed": trimmed, "signature": _file_signature(name, expires, trimmed, burned)}
+    if burned == "1":
+        params["burned"] = "1"
     return f"/file/{quote(name)}?{urlencode(params)}"
 
 
 def _file_authorized(name, query):
     expires = (query.get("expires") or [""])[0]
     trimmed = (query.get("trimmed") or ["0"])[0]
+    burned = (query.get("burned") or ["0"])[0]
     signature = (query.get("signature") or [""])[0]
-    if not re.fullmatch(r"[0-9]{1,12}", expires) or trimmed not in ("0", "1") or not re.fullmatch(r"[0-9a-f]{64}", signature):
+    if not re.fullmatch(r"[0-9]{1,12}", expires) or trimmed not in ("0", "1") or burned not in ("0", "1") or not re.fullmatch(r"[0-9a-f]{64}", signature):
         return False
     now = int(time.time())
     return now < int(expires) <= now + FILE_LINK_TTL_SECONDS and hmac.compare_digest(
-        signature, _file_signature(name, expires, trimmed)
+        signature, _file_signature(name, expires, trimmed, burned)
     )
 
 
@@ -1892,7 +1999,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", self._cors_origin())
         self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
+        self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed, X-ClipsMe-Captions-Burned")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
@@ -1910,7 +2017,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, X-Goog-Api-Key, X-ClipsMe-Owner-Token, Authorization")
-        self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
+        self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed, X-ClipsMe-Captions-Burned")
         self.end_headers()
 
     def do_POST(self):
@@ -2270,21 +2377,42 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(403, {"code": "youtube_region_unavailable", "error": "Video unavailable in this region"})
                 return self._json(502, {"error": "platform media download failed"})
             trimmed = "0"
+            burned = "0"
             ratio = (q.get("ratio") or ["9:16"])[0].strip()
             fx_s = (q.get("fx") or ["0.5"])[0].strip()
+            crop_mode = (q.get("cropmode") or [""])[0].strip().lower()
+            burn_caps = (q.get("burncaps") or ["0"])[0] == "1"
             if start_s:
                 fx_v = float(fx_s) if re.fullmatch(r"0(\.\d+)?|1(\.0+)?", fx_s) else 0.5
-                t_path, err = trim_and_crop_clip(path, float(start_s), float(end_s), ratio, fx_v)
+                s_val, e_val = float(start_s), float(end_s)
+                cues = []
+                if burn_caps:
+                    cap_lang = re.sub(r"[^a-zA-Z0-9_-]", "", (q.get("caplang") or ["en"])[0]) or "en"
+                    yt_id = _extract_yt_id(url)
+                    if yt_id:
+                        _, yt_lines = _fetch_yt_info_and_captions(yt_id, cap_lang)
+                        cues = _filter_cues_for_range(yt_lines, s_val, e_val)
+                cap_style = (q.get("capstyle") or ["gold"])[0].strip().lower()
+                cap_pos = (q.get("cappos") or ["bottom"])[0].strip().lower()
+                cap_size = (q.get("capsize") or ["md"])[0].strip().lower()
+                t_path = None
+                err = None
+                if cues:
+                    t_path, err = trim_and_crop_clip(path, s_val, e_val, ratio, fx_v, crop_mode, cues, cap_style, cap_pos, cap_size)
+                    if t_path:
+                        burned = "1"
+                if not t_path:
+                    t_path, err = trim_and_crop_clip(path, s_val, e_val, ratio, fx_v, crop_mode)
                 if not t_path:
                     return self._json(502, {"error": "Full HD clip encoding failed"})
                 path = t_path
                 trimmed = "1"
             name = os.path.basename(path)
             self.send_response(302)
-            self.send_header("Location", _file_redirect(name, trimmed))
+            self.send_header("Location", _file_redirect(name, trimmed, burned))
             self.send_header("Cache-Control", "private, no-store")
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
+            self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed, X-ClipsMe-Captions-Burned")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -2297,6 +2425,7 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.exists(path):
                 return self._json(404, {"error": "file not found"})
             is_trim = (q.get("trimmed") or ["0"])[0] == "1"
+            is_burned = (q.get("burned") or ["0"])[0] == "1"
             dl_name = "clipsme-clip.mp4" if is_trim else m.group(1)
             size = os.path.getsize(path)
             if size >= MAX_OUTPUT_BYTES:
@@ -2308,8 +2437,9 @@ class Handler(BaseHTTPRequestHandler):
                              f'attachment; filename="{dl_name}"')
             self.send_header("Cache-Control", "private, no-store")
             self.send_header("X-ClipsMe-Trimmed", "1" if is_trim else "0")
+            self.send_header("X-ClipsMe-Captions-Burned", "1" if is_burned else "0")
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed")
+            self.send_header("Access-Control-Expose-Headers", "Content-Disposition, X-ClipsMe-Trimmed, X-ClipsMe-Captions-Burned")
             self.end_headers()
             if self.command != "HEAD":
                 with open(path, "rb") as f:
