@@ -160,6 +160,27 @@ class DownloadTest(unittest.TestCase):
             self.assertFalse(f1.exists())
             self.assertTrue(f2.exists())
 
+    def test_1c_caption_and_next_heatmap_fallbacks(self):
+        import json
+        json3 = json.dumps({"events": [{"tStartMs": 1500, "dDurationMs": 2500, "segs": [{"utf8": "Hello"}, {"utf8": " world"}]}]})
+        self.assertEqual(server._parse_caption_payload(json3), [{"t": 1.5, "end": 4.0, "text": "Hello world"}])
+        xml = "<transcript><text start=\"2.0\" dur=\"3.5\">Line   one</text></transcript>"
+        self.assertEqual(server._parse_caption_payload(xml), [{"t": 2.0, "end": 5.5, "text": "Line one"}])
+        next_payload = '{"approxDurationMs":"120000","startMillis":"0","durationMillis":"12000","intensityScoreNormalized":0.85}'
+        class FakeResp:
+            def __init__(self, body):
+                self._b = body.encode()
+            def read(self, *_):
+                return self._b
+        fake_opener = type("O", (), {"open": lambda self, *a, **kw: FakeResp(next_payload)})()
+        with patch.object(server.subprocess, "run", side_effect=subprocess.SubprocessError("blocked")), \
+             patch.object(server, "_it_opener", return_value=fake_opener), \
+             patch.object(server, "_yt_data_api_info", return_value={"duration": 120, "title": "T"}):
+            res = server._replay_info("abcdefghijk")
+        self.assertEqual(res["duration"], 120)
+        self.assertEqual(len(res["heatmap"]), 1)
+        self.assertEqual(res["heatmap"][0]["value"], 0.85)
+
 
 if __name__ == "__main__":
     unittest.main()

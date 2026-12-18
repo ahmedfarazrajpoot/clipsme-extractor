@@ -804,7 +804,11 @@ def fetch(url, quality):
                 client_attempts.append((None, True))
                 if proxy_url or pot_server_alive():
                     client_attempts.append(("youtube:player_client=web_safari,web", True))
+                if pot_server_alive():
+                    client_attempts.append(("youtube:player_client=mweb", True))
                 client_attempts.append(("youtube:player_client=tv,android_vr", False))
+                if pot_server_alive():
+                    client_attempts.append(("youtube:player_client=mweb,web_embedded", False))
             else:
                 client_attempts.extend([
                     (None, False),
@@ -841,7 +845,7 @@ def fetch(url, quality):
             ]
             if is_yt and has_node:
                 cmd += ["--js-runtimes", "node"]
-            if ext_args is None or "web" in ext_args:
+            if ext_args is None or ("web" in ext_args and "safari" not in ext_args):
                 cmd += ["--user-agent", BROWSER_UA]
             if ext_args:
                 cmd += ["--extractor-args", ext_args]
@@ -1069,8 +1073,244 @@ def _analyze_audio_rms(src_path):
     return {"rms": rms_norm, "speech": speech, "step": 0.25, "duration": round(len(rms_list) * 0.25, 2)}
 
 
+def _parse_iso_duration(iso):
+    m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", str(iso or "").strip())
+    if not m:
+        return 0
+    return int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+
+
+def _parse_caption_payload(raw_txt):
+    """Parse YouTube json3 or timedtext XML/srv3 payload into [{t, end, text}]."""
+    raw = (raw_txt or "").lstrip()
+    if not raw:
+        return []
+    lines = []
+    if raw.startswith("{"):
+        try:
+            jd = json.loads(raw)
+            for ev in jd.get("events") or []:
+                segs = ev.get("segs") or []
+                txt = re.sub(r"\s+", " ", "".join(str(s.get("utf8") or "") for s in segs)).strip()
+                if not txt:
+                    continue
+                t0 = float(ev.get("tStartMs") or 0) / 1000.0
+                d0 = float(ev.get("dDurationMs") or 3000) / 1000.0
+                lines.append({"t": round(t0, 2), "end": round(t0 + max(0.5, d0), 2), "text": txt})
+            return lines
+        except Exception:
+            return []
+    try:
+        root = ET.fromstring(raw)
+        for el in root.findall(".//text"):
+            txt = re.sub(r"\s+", " ", "".join(el.itertext())).strip()
+            if txt:
+                t0 = float(el.attrib.get("start") or 0)
+                d0 = float(el.attrib.get("dur") or 3.0)
+                lines.append({"t": round(t0, 2), "end": round(t0 + d0, 2), "text": txt})
+        if not lines:
+            for el in root.findall(".//p"):
+                if "t" not in el.attrib:
+                    continue
+                txt = re.sub(r"\s+", " ", "".join(el.itertext())).strip()
+                if txt:
+                    t0 = float(el.attrib.get("t") or 0) / 1000.0
+                    d0 = float(el.attrib.get("d") or 3000) / 1000.0
+                    lines.append({"t": round(t0, 2), "end": round(t0 + d0, 2), "text": txt})
+    except Exception:
+        pass
+    return lines
+
+
+def _fetch_caption_url(opener, base_url, ua, cookie_hdr=""):
+    if not base_url:
+        return []
+    hdrs = {"User-Agent": ua}
+    if cookie_hdr:
+        hdrs["Cookie"] = cookie_hdr
+    urls = [base_url]
+    if "fmt=" not in base_url:
+        urls.append(base_url + ("&" if "?" in base_url else "?") + "fmt=json3")
+    for u in urls:
+        try:
+            raw = opener.open(Request(u, headers=hdrs), timeout=8).read(2_000_000).decode("utf-8", "ignore")
+            lines = _parse_caption_payload(raw)
+            if lines:
+                return lines
+        except Exception:
+            continue
+    return []
+
+
+def _pick_caption_track(tracks, lang="en"):
+    if not tracks:
+        return None
+    for t in tracks:
+        if (t.get("languageCode") or "").lower() == lang.lower():
+            return t
+    for t in tracks:
+        if (t.get("languageCode") or "").lower().startswith(lang.lower()):
+            return t
+    return tracks[0]
+
+
+def _ytdlp_caption_lines(opener, d, lang="en", orig_lang="", cookie_hdr=""):
+    for bucket_name in ("subtitles", "automatic_captions"):
+        bucket = d.get(bucket_name) or {}
+        if not isinstance(bucket, dict) or not bucket:
+            continue
+        candidates = [lang, f"{lang}-orig", orig_lang, f"{orig_lang}-orig", "en"]
+        for k in bucket.keys():
+            if k.endswith("-orig"):
+                candidates.append(k)
+        candidates.extend(bucket.keys())
+        seen = set()
+        for code in candidates:
+            if not code or code in seen or code not in bucket:
+                continue
+            seen.add(code)
+            entries = bucket.get(code) or []
+            entries_sorted = sorted(
+                [e for e in entries if isinstance(e, dict) and e.get("url")],
+                key=lambda e: 0 if e.get("ext") == "json3" else 1 if e.get("ext") in ("srv1", "srv2", "srv3") else 2,
+            )
+            for ent in entries_sorted[:2]:
+                lines = _fetch_caption_url(opener, ent["url"], BROWSER_UA, cookie_hdr)
+                if lines:
+                    return lines
+    return []
+
+
+def _fetch_yt_next_heatmap(yt_id, opener=None, cookie_hdr=""):
+    """Fetch public Most Replayed heatmap + basic metadata via youtubei/v1/next."""
+    if not yt_id:
+        return None
+    opener = opener or _it_opener(active_proxy_url())
+    body = {
+        "videoId": yt_id,
+        "context": {"client": {"clientName": "WEB", "clientVersion": "2.20260508.01.0", "hl": "en"}},
+    }
+    hdrs = {
+        "Content-Type": "application/json",
+        "User-Agent": BROWSER_UA,
+        "Origin": "https://www.youtube.com",
+        "Referer": f"https://www.youtube.com/watch?v={yt_id}",
+        "Cookie": cookie_hdr or _IT_CONSENT_COOKIE,
+    }
+    try:
+        raw = opener.open(
+            Request("https://www.youtube.com/youtubei/v1/next?prettyPrint=false", data=json.dumps(body).encode(), headers=hdrs),
+            timeout=10,
+        ).read(4_000_000).decode("utf-8", "ignore")
+    except Exception:
+        return None
+    markers = re.findall(r'"startMillis":"(\d+)","durationMillis":"(\d+)","intensityScoreNormalized":([0-9.eE+-]+)', raw)
+    heatmap = [
+        {"start_time": int(s) / 1000.0, "end_time": (int(s) + int(d)) / 1000.0, "value": float(v)}
+        for s, d, v in markers
+    ]
+    if not heatmap:
+        return None
+    dur = int(round(heatmap[-1]["end_time"]))
+    dm = re.search(r'"approxDurationMs":"(\d+)"', raw)
+    if dm:
+        dur = max(dur, int(int(dm.group(1)) / 1000))
+    tm = re.search(r'"videoPrimaryInfoRenderer":\{"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"', raw)
+    title = ""
+    if tm:
+        try:
+            title = json.loads('"' + tm.group(1) + '"')
+        except Exception:
+            title = tm.group(1)
+    am = re.search(r'"videoOwnerRenderer":\{.*?"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"', raw)
+    uploader = ""
+    if am:
+        try:
+            uploader = json.loads('"' + am.group(1) + '"')
+        except Exception:
+            uploader = am.group(1)
+    return {
+        "id": yt_id,
+        "duration": dur,
+        "lengthSeconds": dur,
+        "title": title,
+        "uploader": uploader,
+        "thumbnail": f"https://i.ytimg.com/vi/{yt_id}/maxresdefault.jpg",
+        "heatmap": heatmap,
+    }
+
+
+def _yt_data_api_info(yt_id):
+    """Fetch duration/title/uploader/views from YouTube Data API v3 when YOUTUBE_API_KEY is configured."""
+    if not yt_id or not YOUTUBE_API_KEY or not _charge_youtube_request("videos"):
+        return None
+    target = f"https://www.googleapis.com/youtube/v3/videos?{urlencode([('part', 'snippet,contentDetails,statistics'), ('id', yt_id), ('key', YOUTUBE_API_KEY)])}"
+    try:
+        with urlopen(Request(target, headers={"Referer": YOUTUBE_REFERER, "Accept": "application/json"}), timeout=8) as resp:
+            items = (json.loads(resp.read(500_000).decode("utf-8", "ignore")).get("items") or [])
+        if not items:
+            return None
+        it = items[0]
+        sn = it.get("snippet") or {}
+        dur = _parse_iso_duration((it.get("contentDetails") or {}).get("duration"))
+        if dur <= 0:
+            return None
+        return {
+            "id": yt_id,
+            "title": sn.get("title") or "",
+            "duration": dur,
+            "lengthSeconds": dur,
+            "thumbnail": f"https://i.ytimg.com/vi/{yt_id}/maxresdefault.jpg",
+            "uploader": sn.get("channelTitle") or "",
+            "view_count": int((it.get("statistics") or {}).get("viewCount") or 0),
+            "language": sn.get("defaultAudioLanguage") or sn.get("defaultLanguage") or "",
+        }
+    except Exception:
+        return None
+
+
+def _yt_watch_info_and_captions(opener, yt_id, lang="en", cookie_hdr=""):
+    """Extract videoDetails + captionTracks directly from the YouTube watch page."""
+    hdrs = {
+        "User-Agent": BROWSER_UA,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cookie": cookie_hdr or _IT_CONSENT_COOKIE,
+    }
+    try:
+        html = opener.open(Request(f"https://www.youtube.com/watch?v={yt_id}", headers=hdrs), timeout=10).read(3_000_000).decode("utf-8", "ignore")
+    except Exception:
+        return None, []
+    m = re.search(r"ytInitialPlayerResponse\s*=\s*\{", html)
+    if not m:
+        return None, []
+    try:
+        data, _ = json.JSONDecoder().raw_decode(html, m.end() - 1)
+    except Exception:
+        return None, []
+    vd = data.get("videoDetails") or {}
+    if not vd.get("lengthSeconds"):
+        return None, []
+    dur = int(float(vd.get("lengthSeconds") or 0))
+    info = {
+        "id": yt_id,
+        "title": vd.get("title") or "",
+        "duration": dur,
+        "lengthSeconds": dur,
+        "thumbnail": f"https://i.ytimg.com/vi/{yt_id}/maxresdefault.jpg",
+        "uploader": vd.get("author") or "",
+        "view_count": int(float(vd.get("viewCount") or 0)),
+    }
+    tracks = ((data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or []
+    pick = _pick_caption_track(tracks, lang)
+    if pick:
+        info["language"] = pick.get("languageCode") or ""
+    lines = _fetch_caption_url(opener, pick.get("baseUrl") if pick else "", BROWSER_UA, cookie_hdr)
+    return info, lines
+
+
 def _replay_info(yt_id):
     """Fetch the public replay curve without downloading the media."""
+    ensure_pot_server()
     cmd = ["yt-dlp", "--ignore-config", "--no-warnings", "--no-playlist",
            "--skip-download", "--ignore-no-formats-error", "--dump-single-json"]
     if shutil.which("node"):
@@ -1078,9 +1318,16 @@ def _replay_info(yt_id):
     px = active_proxy_url()
     if px:
         cmd.extend(["--proxy", px])
+    ck = active_cookies_file()
     try:
-        res = subprocess.run(cmd + ["--", "https://www.youtube.com/watch?v=" + yt_id],
-                             capture_output=True, timeout=18, check=True)
+        with tempfile.TemporaryDirectory() as work:
+            run_cmd = list(cmd)
+            if ck:
+                jar = os.path.join(work, "cookies.txt")
+                shutil.copyfile(ck, jar)
+                run_cmd.extend(["--cookies", jar])
+            res = subprocess.run(run_cmd + ["--", "https://www.youtube.com/watch?v=" + yt_id],
+                                 capture_output=True, timeout=12, check=True)
         data = json.loads(res.stdout)
         if data.get("duration") and data.get("heatmap"):
             result = {k: data.get(k) for k in ("id", "duration", "title", "uploader",
@@ -1093,20 +1340,36 @@ def _replay_info(yt_id):
             return result
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+    opener = _it_opener(px)
+    cookie_hdr = _netscape_cookie_header(ck) if ck else ""
+    next_info = _fetch_yt_next_heatmap(yt_id, opener, cookie_hdr)
+    if next_info:
+        api_info = _yt_data_api_info(yt_id)
+        if api_info:
+            for k in ("duration", "lengthSeconds", "title", "uploader", "view_count", "language"):
+                if api_info.get(k):
+                    next_info[k] = api_info[k]
+        return next_info
     return None
 
 
 def _fetch_yt_info_and_captions(yt_id, lang="en"):
-    """Fetch YouTube metadata + timedtext captions via 2AMB InnerTube (+ WARP fallback)."""
+    """Fetch YouTube metadata + timedtext captions via InnerTube, watch page, yt-dlp, or API."""
     if not yt_id:
         return None, []
     proxy_url = active_proxy_url()
+    ck = active_cookies_file()
+    cookie_hdr = _netscape_cookie_header(ck) if ck else ""
     openers = [_it_opener(proxy_url)]
     if not proxy_url and (warp_alive() or ensure_warp_proxy()):
         openers.append(_it_opener(f"http://127.0.0.1:{WARP_HTTP_PORT}"))
+    best_info = None
     for opener in openers:
         visitor = _it_visitor_data(opener)
-        for cl in _IT_CLIENTS[:2]:
+        for cl in _IT_CLIENTS:
+            is_web = bool(cl.get("isWeb"))
+            if is_web and not cookie_hdr:
+                continue
             body = {
                 "videoId": yt_id, "params": "2AMB",
                 "context": {"client": {"clientName": cl["clientName"], "clientVersion": cl["clientVersion"], "userAgent": cl["userAgent"], "hl": "en", **({"visitorData": visitor} if visitor else {})}},
@@ -1115,13 +1378,20 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
             hdrs = {
                 "Content-Type": "application/json", "User-Agent": cl["userAgent"],
                 "X-YouTube-Client-Name": cl["clientId"], "X-YouTube-Client-Version": cl["clientVersion"],
-                "Cookie": _IT_CONSENT_COOKIE,
+                "Cookie": cookie_hdr if (is_web and cookie_hdr) else _IT_CONSENT_COOKIE,
             }
             if visitor:
                 hdrs["X-Goog-Visitor-Id"] = visitor
+            if is_web and cookie_hdr:
+                sh = _sapisid_hash(cookie_hdr)
+                if sh:
+                    hdrs["Authorization"] = sh
+                    hdrs["Origin"] = "https://www.youtube.com"
+                    hdrs["X-Origin"] = "https://www.youtube.com"
+                    hdrs["X-Goog-AuthUser"] = "0"
             try:
                 api_url = f"https://www.youtube.com/youtubei/v1/player?key={cl['apiKey']}&prettyPrint=false"
-                data = json.loads(opener.open(Request(api_url, data=json.dumps(body).encode(), headers=hdrs), timeout=10).read().decode("utf-8", "ignore"))
+                data = json.loads(opener.open(Request(api_url, data=json.dumps(body).encode(), headers=hdrs), timeout=8).read().decode("utf-8", "ignore"))
             except Exception:
                 continue
             vd = data.get("videoDetails") or {}
@@ -1136,59 +1406,67 @@ def _fetch_yt_info_and_captions(yt_id, lang="en"):
                 "uploader": vd.get("author") or "",
                 "view_count": int(float(vd.get("viewCount") or 0)),
             }
-            lines = []
             tracks = ((data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or []
-            pick = next((t for t in tracks if (t.get("languageCode") or "").startswith(lang)), tracks[0] if tracks else None)
+            pick = _pick_caption_track(tracks, lang)
             if pick:
                 info["language"] = pick.get("languageCode") or ""
-            if pick and pick.get("baseUrl"):
-                try:
-                    xml_raw = opener.open(Request(pick["baseUrl"], headers={"User-Agent": cl["userAgent"]}), timeout=8).read(2_000_000).decode("utf-8", "ignore")
-                    root = ET.fromstring(xml_raw)
-                    for el in root.findall(".//text"):
-                        txt = re.sub(r"\s+", " ", "".join(el.itertext())).strip()
-                        if txt:
-                            t0 = float(el.attrib.get("start") or 0)
-                            d0 = float(el.attrib.get("dur") or 3.0)
-                            lines.append({"t": round(t0, 2), "end": round(t0 + d0, 2), "text": txt})
-                    if not lines:
-                        for el in root.findall(".//p"):
-                            if "t" not in el.attrib:
-                                continue
-                            txt = re.sub(r"\s+", " ", "".join(el.itertext())).strip()
-                            if txt:
-                                t0 = float(el.attrib.get("t") or 0) / 1000.0
-                                d0 = float(el.attrib.get("d") or 3000) / 1000.0
-                                lines.append({"t": round(t0, 2), "end": round(t0 + d0, 2), "text": txt})
-                except Exception:
-                    pass
-            return info, lines
-    # Fallback: yt-dlp with cookies + PO-token provider
+            lines = _fetch_caption_url(opener, pick.get("baseUrl") if pick else "", cl["userAgent"], cookie_hdr if is_web else "")
+            if lines:
+                return info, lines
+            best_info = best_info or info
+    w_info, w_lines = _yt_watch_info_and_captions(openers[0], yt_id, lang, cookie_hdr)
+    if w_info:
+        best_info = best_info or w_info
+        if w_lines:
+            return w_info, w_lines
+    # Fallback: yt-dlp with cookies + PO-token provider (+ --ignore-no-formats-error so metadata & captions survive format blocks)
     try:
         ensure_pot_server()
         cmd = ["yt-dlp", "-4", "--ignore-config", "--no-playlist", "--no-warnings",
-            "--socket-timeout", "15", "--dump-single-json", "--skip-download"]
+               "--skip-download", "--ignore-no-formats-error", "--socket-timeout", "10", "--dump-single-json"]
         if shutil.which("node"):
             cmd += ["--js-runtimes", "node"]
-        ck = active_cookies_file()
-        if ck:
-            jar = os.path.join(tempfile.gettempdir(), "clipsme_cookies.txt")
-            shutil.copyfile(ck, jar)
-            cmd += ["--cookies", jar]
-        cmd.append(f"https://www.youtube.com/watch?v={yt_id}")
-        run = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-        if run.returncode == 0 and run.stdout.strip():
+        if proxy_url:
+            cmd += ["--proxy", proxy_url]
+        with tempfile.TemporaryDirectory() as work:
+            if ck:
+                jar = os.path.join(work, "cookies.txt")
+                shutil.copyfile(ck, jar)
+                cmd += ["--cookies", jar]
+            cmd += ["--", f"https://www.youtube.com/watch?v={yt_id}"]
+            run = subprocess.run(cmd, capture_output=True, text=True, timeout=14)
+        if run.stdout and run.stdout.strip().startswith("{"):
             d = json.loads(run.stdout)
             if d.get("duration"):
-                return {"id": yt_id, "title": d.get("title") or "",
-                        "duration": int(d["duration"]), "lengthSeconds": int(d["duration"]),
-                        "thumbnail": f"https://i.ytimg.com/vi/{yt_id}/maxresdefault.jpg",
-                        "uploader": d.get("uploader") or "",
-                        "view_count": int(d.get("view_count") or 0)}, []
-        print("info yt-dlp fallback failed:", (run.stderr or "")[-300:], flush=True)
+                orig_lang = d.get("language") or next(
+                    (k[:-5] for k in (d.get("automatic_captions") or {}) if k.endswith("-orig")), "")
+                y_info = {
+                    "id": yt_id,
+                    "title": d.get("title") or "",
+                    "duration": int(d["duration"]),
+                    "lengthSeconds": int(d["duration"]),
+                    "thumbnail": f"https://i.ytimg.com/vi/{yt_id}/maxresdefault.jpg",
+                    "uploader": d.get("uploader") or "",
+                    "view_count": int(d.get("view_count") or 0),
+                    "language": orig_lang,
+                }
+                if d.get("heatmap"):
+                    y_info["heatmap"] = d["heatmap"]
+                y_lines = _ytdlp_caption_lines(openers[0], d, lang, orig_lang, cookie_hdr)
+                if y_lines or y_info.get("heatmap"):
+                    return y_info, y_lines
+                best_info = best_info or y_info
+        else:
+            print("info yt-dlp fallback failed:", (run.stderr or "")[-300:], flush=True)
     except Exception as exc:
         print("info yt-dlp fallback error:", exc, flush=True)
-    return None, []
+    if not best_info:
+        best_info = _yt_data_api_info(yt_id)
+    if best_info and not best_info.get("heatmap"):
+        next_info = _fetch_yt_next_heatmap(yt_id, openers[0], cookie_hdr)
+        if next_info and next_info.get("heatmap"):
+            best_info["heatmap"] = next_info["heatmap"]
+    return best_info, []
 
 
 _SF_VIRAL_WORDS = ("no way", "wait", "what", "crazy", "insane", "oh my god", "unbelievable", "shocking", "finally", "secret", "never", "mistake", "truth", "actually", "stop")
