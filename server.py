@@ -290,18 +290,18 @@ _IT_VISITOR_AT = 0.0
 _IT_CONSENT_COOKIE = "CONSENT=YES+cb; SOCS=CAESEwgDEgk0OTM1MDE2NzEaAmVuIAEaBgiA_LyoBg; YSC=DwKYExXM6hI; VISITOR_INFO1_LIVE=oFPXFMrLYLo"
 _IT_CLIENTS = [
     {
-        "clientName": "ANDROID_VR",
-        "clientVersion": "1.65.10",
-        "userAgent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        "apiKey": "",
-        "clientId": "28",
-    },
-    {
         "clientName": "ANDROID",
         "clientVersion": "20.10.38",
         "userAgent": "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
         "apiKey": "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w",
         "clientId": "3",
+    },
+    {
+        "clientName": "ANDROID_VR",
+        "clientVersion": "1.65.10",
+        "userAgent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        "apiKey": "",
+        "clientId": "28",
     },
     {
         "clientName": "WEB",
@@ -333,7 +333,7 @@ def _it_visitor_data(opener):
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        html = opener.open(req, timeout=8).read().decode("utf-8", "ignore")
+        html = opener.open(req, timeout=4).read(500_000).decode("utf-8", "ignore")
         m = re.search(r'"visitorData"\s*:\s*"([^"]+)"', html)
         if m:
             _IT_VISITOR_VAL = unquote(m.group(1))
@@ -379,8 +379,20 @@ def _sapisid_hash(cookie_str):
 
 def _it_stream_save(opener, stream_url, ua, out_path):
     req = Request(stream_url, headers={"User-Agent": ua, "Origin": "https://www.youtube.com", "Referer": "https://www.youtube.com/"})
-    with opener.open(req, timeout=25) as resp, open(out_path, "wb") as wf:
-        shutil.copyfileobj(resp, wf)
+    started = time.monotonic()
+    total = 0
+    with opener.open(req, timeout=15) as resp, open(out_path, "wb") as wf:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_OUTPUT_BYTES:
+                return False
+            wf.write(chunk)
+            elapsed = time.monotonic() - started
+            if elapsed > 45 or (elapsed >= 8 and total < 1_600_000):
+                return False
     return os.path.exists(out_path) and os.path.getsize(out_path) > 50_000
 
 
@@ -840,6 +852,7 @@ def fetch(url, quality):
                 "yt-dlp", "-4", "--ignore-config", "--no-playlist", "--no-warnings",
                 "--socket-timeout", "10",
                 "--retries", "2",
+                "--concurrent-fragments", "4",
                 "--max-filesize", str(MAX_OUTPUT_BYTES), "-f", fmt, "--merge-output-format", "mp4",
                 "-o", os.path.join(CACHE_DIR, f"{key}.%(ext)s"),
             ]
